@@ -315,6 +315,8 @@ def _main_safe() -> None:
         # В меню Telegram — только главное (остальные команды тоже работают: /about, /logs, /sys, …)
         BOT_COMMANDS = [
             BotCommand(command="menu", description="главное меню"),
+            BotCommand(command="auto", description="🤖 автоматический режим"),
+            BotCommand(command="manual", description="✋ ручной режим"),
             BotCommand(command="ads", description="реклама: заказы и канал"),
             BotCommand(command="sales", description="автоответы и обучение"),
             BotCommand(command="lots", description="тексты и цены лотов"),
@@ -501,10 +503,12 @@ def _main_safe() -> None:
             from bot.handlers.sales_brain import router as sales_brain_router
             from bot.handlers.ad_orders import router as ad_orders_router
             from bot.handlers.ad_autopost import router as ad_autopost_router
+            from bot.handlers.work_mode import router as work_mode_router
 
             dp.include_router(setup_router)
             dp.include_router(twofa_router)      # /login, /2fa_setup и т.д. — до auth
             dp.include_router(golden_key_router) # 🔑 смена golden_key с телефона
+            dp.include_router(work_mode_router)    # 🤖/✋ автоматический / ручной режим
             dp.include_router(ad_autopost_router)  # 📣 кнопки автопубликации
             dp.include_router(ad_orders_router)  # 📢 заказы рекламы (ссылка на пост)
             dp.include_router(lot_texts_router)  # 📝 тексты и цены лотов

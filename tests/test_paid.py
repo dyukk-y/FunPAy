@@ -7,6 +7,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from config.settings import OrderPaidReplySettings
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 PAID = ("Покупатель Vasya123 оплатил заказ #ABCD1234. Telegram, Реклама, Пост в канале на 24 ч. "
@@ -90,7 +92,7 @@ def test_paid_reply_once_per_order(paid):
     order = NS(id="ABCD1234", chat_id=55, buyer_username="Vasya", price=100, description="Пост")
     asyncio.run(orx.handle_order_paid(order))
     asyncio.run(orx.handle_order_paid(order))         # дубль события / перезапуск
-    assert out == [(55, "Пришлите пост на @theaugustine")]
+    assert out == [(55, OrderPaidReplySettings().text)]
     asyncio.run(orx.handle_order_paid(NS(id="ZZZZ0000", chat_id=56, buyer_username="Bob")))
     assert len(out) == 2
 
@@ -126,7 +128,7 @@ def test_paid_reply_via_system_message_once(paid):
     msg = NS(author_id=0, chat_id=777, text=PAID)
     asyncio.run(orx.paid_from_system_message(msg))
     asyncio.run(orx.handle_order_paid(NS(id="ABCD1234", chat_id=777, buyer_username="Vasya123")))  # основной путь
-    assert out == [(777, "Пришлите пост на @theaugustine")]
+    assert out == [(777, OrderPaidReplySettings().text)]
 
 
 def test_old_default_text_migrated(tmp_path):
@@ -135,7 +137,7 @@ def test_old_default_text_migrated(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"order_paid_reply": {"text": "Присылайте текст рекламы на @theaugustine"}}),
                     encoding="utf-8")
-    assert ConfigManager(path).settings.order_paid_reply.text == "Пришлите пост на @theaugustine"
+    assert ConfigManager(path).settings.order_paid_reply.text == OrderPaidReplySettings().text
 
 
 def test_old_mode_system_message_gets_system_author(monkeypatch):

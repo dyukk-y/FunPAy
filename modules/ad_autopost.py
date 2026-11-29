@@ -383,9 +383,9 @@ def _msg_key(msg) -> str:
 
 @event_bus.on(Event.NEW_MESSAGE)
 async def on_new_message(message) -> None:
+    # Флажок автопубликации отвечает только за НОВЫЕ заказы: начатые (покупатель уже
+    # присылает пост) доводятся до конца, даже если вы переключились на ручной режим.
     try:
-        if not active():
-            return
         chat_id = getattr(message, "chat_id", None)
         if not chat_id:
             return
@@ -902,6 +902,16 @@ async def reset(order_id: str, tell_buyer: bool = True) -> None:
     if tell_buyer:
         await ad._send_to_buyer(e, "Давайте соберём пост заново 🙂 Пришлите текст (и фото, если нужно), "
                                    "затем напишите «готово».")
+
+
+IN_FLIGHT = (PENDING, COLLECT, CONFIRM, READY, APPROVAL, QUEUED, FAILED)
+
+
+def in_flight_orders() -> List[dict]:
+    """Заказы, которые сейчас ведёт автопубликация (ещё не опубликованы)."""
+    with ad._lock:
+        return sorted([e for e in ad._load().values() if _post(e).get("stage") in IN_FLIGHT],
+                      key=lambda e: e.get("ts", 0))
 
 
 def to_manual(order_id: str) -> None:

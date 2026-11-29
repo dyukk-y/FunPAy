@@ -313,7 +313,8 @@ class OrderConfirmReplySettings(BaseModel):
 class OrderPaidReplySettings(BaseModel):
     """Автоответ покупателю сразу после оплаты заказа (форк)."""
     enabled: bool = True
-    text: str = "Пришлите пост на @theaugustine"
+    text: str = ("Спасибо за покупку! 🙌 Пришлите сюда, в этот чат, текст рекламного поста (и фото, если нужно) — "
+                 "опубликую и пришлю ссылку.")
     delay_sec: int = 3                    # пауза, чтобы ответ пришёл после системного сообщения FunPay
 
 
@@ -603,6 +604,14 @@ class ConfigManager:
                     settings.ad_post.channel_id = AdPostSettings().channel_id
                 settings.ad_post.enabled = True
                 migrations["fork_auto_v2"] = True
+                need_save = True
+
+            # Форк v3: «всё в чате FunPay» — прежний текст после оплаты (с @theaugustine) → новый
+            if not migrations.get("fork_paid_text_v3"):
+                if settings.order_paid_reply.text.strip() in ("Пришлите пост на @theaugustine",
+                                                               "Присылайте текст рекламы на @theaugustine"):
+                    settings.order_paid_reply.text = OrderPaidReplySettings().text
+                migrations["fork_paid_text_v3"] = True
                 need_save = True
 
             # Форк: старый текст ответа после оплаты по умолчанию → новый

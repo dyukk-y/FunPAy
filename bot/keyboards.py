@@ -20,12 +20,18 @@ def kb_unauthorized() -> InlineKeyboardMarkup:
 def kb_main_menu() -> InlineKeyboardMarkup:
     """Главное меню: только самое нужное. Всё остальное — в «⚙️ Все настройки»."""
     b = InlineKeyboardBuilder()
+    try:
+        from modules import work_mode
+        mode_label = work_mode.label()
+    except Exception:
+        mode_label = "Режим"
+    b.button(text=f"{mode_label} режим — сменить", callback_data="wm:menu")
     b.button(text="📢 Реклама", callback_data="ad:menu")
     b.button(text="🧠 Автоответы", callback_data="sb:main")
     b.button(text="📝 Тексты и цены", callback_data="lt:main")
     b.button(text="🔑 golden_key", callback_data="gk:ask")
     b.button(text="⚙️ Все настройки", callback_data="menu:more")
-    b.adjust(2, 2, 1)
+    b.adjust(1, 2, 2, 1)
     return b.as_markup()
 
 

@@ -75,7 +75,8 @@ def main_text() -> str:
     """Главный экран: всё важное одним взглядом."""
     from utils.branding import BOT_NAME
     st = s()
-    lines = [f"🤖 <b>{BOT_NAME}</b>", ""]
+    from modules import work_mode
+    lines = [f"🤖 <b>{BOT_NAME}</b>", f"Режим: <b>{work_mode.label()}</b> (/auto · /manual)", ""]
     try:
         clients = accounts_manager.connected_clients()
         if clients:
