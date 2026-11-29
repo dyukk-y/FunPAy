@@ -873,7 +873,8 @@ async def _react(client, message, text: str, buyer: str) -> None:
         # сообщение — шаблонный ответ тут не нужен
         try:
             from modules.ad_orders import chats_waiting_post
-            if str(chat_id) in chats_waiting_post():
+            from modules.ad_autopost import is_buyer_command
+            if str(chat_id) in chats_waiting_post() or is_buyer_command(text, chat_id):
                 return
         except Exception:
             pass

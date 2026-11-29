@@ -97,6 +97,7 @@ def test_full_pipeline(tmp_path, monkeypatch):
         await settle()
         await event_bus.emit(Event.NEW_MESSAGE, msg(BUYER_ID, "да"))
         await settle()
+        acc.order_status = "CLOSED"                                                    # на FunPay заказ подтверждён
         await event_bus.emit(Event.NEW_MESSAGE, msg(0, CONFIRM_TEXT, author="FunPay"))  # покупатель подтвердил
         await settle()
 

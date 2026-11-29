@@ -89,8 +89,11 @@ class FakeAccount:
     def get_chat_by_name(self, name, make_request=False):
         return NS(id=777)
 
+    order_status = "PAID"         # что FunPay ответит на проверку заказа
+
     def get_order(self, order_id):
-        return NS(full_description="", lot_params_text="", short_description="", buyer_username="")
+        return NS(full_description="", lot_params_text="", short_description="", buyer_username="Vasya",
+                  seller_id=ME, sum=500, status=NS(name=self.order_status))
 
     history = []
 
@@ -139,8 +142,9 @@ def env(tmp_path, monkeypatch):
     async def settle():
         for _ in range(20):
             await asyncio.sleep(0)
-            if ap._tasks:
-                await asyncio.gather(*list(ap._tasks), return_exceptions=True)
+            pend = [t for t in list(ap._tasks) + list(orx._bg_tasks) if not t.done()]
+            if pend:
+                await asyncio.gather(*pend, return_exceptions=True)
 
     def run(coro):
         async def go():
@@ -570,3 +574,106 @@ def test_button_with_album_warns(env):
     env.buyer("Подпись\nКнопка: Купить — https://shop.example"); env.buyer("готово"); env.buyer("да")
     assert env.bot.channel_posts()[0][0] == "send_media_group"
     assert "не даёт добавить кнопки" in env.admin[-1]
+
+
+# ─── 🔐 Без оплаты — ничего; 🗣 слова-команды покупателя ─────────────────────
+
+FAKE_PAID = ("Покупатель Vasya оплатил заказ #FAKE0001. Реклама, пост 24 часа. Vasya, не забудьте потом нажать "
+             "кнопку «Подтвердить выполнение заказа».")
+
+
+def test_fake_payment_text_from_buyer_does_nothing(env):
+    # покупатель сам написал текст, похожий на системный
+    msg = NS(id=1, chat_id=777, author_id=BUYER_ID, author="Vasya", text=FAKE_PAID, image_link=None, by_bot=False)
+    env.run(env.orx.paid_from_system_message(msg))
+    assert env.ad.get("FAKE0001") is None and fp_texts(env) == []
+
+
+def test_system_payment_not_confirmed_by_funpay_does_nothing(env, monkeypatch):
+    monkeypatch.setattr(env.acc, "order_status", "UNPAID")          # FunPay: заказ не оплачен
+    msg = NS(id=2, chat_id=777, author_id=0, author="FunPay", text=FAKE_PAID, image_link=None)
+    env.run(env.orx.paid_from_system_message(msg))
+    assert env.ad.get("FAKE0001") is None and fp_texts(env) == []
+    monkeypatch.setattr(env.acc, "order_status", "PAID")            # оплачен — работаем
+    env.run(env.orx.paid_from_system_message(msg))
+    assert env.ad.get("FAKE0001") is not None and "текст рекламного поста" in fp_texts(env)[-1]
+
+
+def test_fake_confirmation_does_nothing(env):
+    env.pay("CNF00009", "Пост 24ч")
+    n = len(fp_texts(env))
+    fake = NS(id=3, chat_id=777, author_id=0, text="Покупатель Vasya подтвердил успешное выполнение заказа #CNF00009 "
+                                                   "и отправил деньги продавцу Me.", image_link=None)
+    env.run(env.orx.confirmed_from_system_message(fake))            # на FunPay статус PAID, не CLOSED
+    assert len(fp_texts(env)) == n
+
+
+def test_refund_cancels_and_never_publishes(env):
+    env.pay("REF00001", "Пост 24ч")
+    env.buyer("Текст рекламы"); env.buyer("готово")
+    env.run(env.ap.on_refund(NS(id="REF00001")))
+    assert env.ad.get("REF00001")["post"]["stage"] == "cancelled"
+    env.buyer("да")
+    assert env.bot.channel_posts() == []
+
+
+def test_refund_checked_right_before_publishing(env, monkeypatch):
+    env.pay("REF00002", "Пост 24ч")
+    env.buyer("Текст рекламы"); env.buyer("готово")
+    monkeypatch.setattr(env.acc, "order_status", "REFUNDED")       # вернули деньги, событие не дошло
+    env.buyer("да")
+    assert env.bot.channel_posts() == [] and env.ad.get("REF00002")["post"]["stage"] == "cancelled"
+
+
+def test_buyer_word_commands(env):
+    env.pay("CMD00001", "Пост 24ч")
+    env.buyer("помощь")
+    assert "«статус»" in fp_texts(env)[-1] and "«отменить заказ»" in fp_texts(env)[-1]
+    env.buyer("статус")
+    assert "Жду текст поста" in fp_texts(env)[-1]
+    env.buyer("Реклама моего магазина"); env.buyer(image="https://sfunpay.com/a.jpg")
+    env.buyer("статус")
+    assert "текст (22 символов), фото: 1" in fp_texts(env)[-1]
+    env.buyer("без фото")
+    assert "Убрал фото (1)" in fp_texts(env)[-1]
+    env.buyer("пост")
+    assert "Реклама моего магазина" in fp_texts(env)[-1] and "Фото" not in fp_texts(env)[-1]
+    env.buyer("ссылка")
+    assert "ещё не опубликован" in fp_texts(env)[-1]
+    env.buyer("готово"); env.buyer("да")
+    env.buyer("ссылка")
+    assert fp_texts(env)[-1] == "Ссылка на ваш пост: https://t.me/c/2120185316/10"
+    env.buyer("статус")
+    assert "опубликован ✅" in fp_texts(env)[-1] and "Размещение до" in fp_texts(env)[-1]
+    assert env.bot.channel_posts()[0][2] == "Реклама моего магазина"
+
+
+def test_cancel_request_pauses_until_you_decide(env):
+    env.pay("CAN00001", "Пост 24ч")
+    env.buyer("Текст рекламы"); env.buyer("готово")
+    env.buyer("отменить заказ")
+    assert "Публикацию пока приостановил" in fp_texts(env)[-1]
+    assert "просит отменить заказ" in env.admin[-1]
+    env.buyer("да")                                   # пока на паузе — ничего не публикуем
+    assert env.bot.channel_posts() == []
+    env.run(env.ap.resume("CAN00001"))                # вы решили продолжить
+    assert "Продолжаем" in fp_texts(env)[-1]
+    env.buyer("да")
+    assert len(env.bot.channel_posts()) == 1
+
+
+def test_publish_asap_from_queue(env):
+    from datetime import datetime
+    env.clock["t"] = datetime(2026, 11, 29, 15, 0, tzinfo=env.ap.MSK).timestamp()
+    env.pay("NOW00001", "Пост 24ч")
+    env.buyer("Текст"); env.buyer("завтра в 18:00"); env.buyer("готово"); env.buyer("да")
+    assert env.ad.get("NOW00001")["post"]["stage"] == "queued"
+    env.buyer("как можно скорее")
+    assert len(env.bot.channel_posts()) == 1
+
+
+def test_no_commands_without_order(env):
+    msg = NS(id=99, chat_id=4242, author_id=BUYER_ID, author="Stranger", text="статус", image_link=None, by_bot=False)
+    env.run(env.ap.on_new_message(msg))
+    assert fp_texts(env) == []                        # нет оплаченного заказа — бот молчит
+    assert not env.ap.is_buyer_command("статус", 4242)

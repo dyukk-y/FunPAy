@@ -355,7 +355,8 @@ class AdPostSettings(BaseModel):
         "• нужен репост вашего поста — просто пришлите ссылку на него;\n"
         "• нужно другое время — напишите, например, «завтра в 18:00»;\n"
         "• нужна кнопка под постом — строкой «Кнопка: текст — ссылка».\n"
-        "Когда всё отправите, напишите «готово» — я покажу, как будет выглядеть пост."
+        "Когда всё отправите, напишите «готово» — я покажу, как будет выглядеть пост.\n"
+        "Все команды — слово «помощь» 🙂"
     )
 
     def active(self) -> bool:
@@ -607,6 +608,14 @@ class ConfigManager:
                     settings.ad_post.channel_id = AdPostSettings().channel_id
                 settings.ad_post.enabled = True
                 migrations["fork_auto_v2"] = True
+                need_save = True
+
+            # Форк v5: в инструкции — подсказка про «помощь» (если вы её не меняли)
+            if not migrations.get("fork_prompt_v5"):
+                v4 = AdPostSettings().prompt.rsplit("\nВсе команды", 1)[0]
+                if settings.ad_post.prompt.strip() == v4.strip():
+                    settings.ad_post.prompt = AdPostSettings().prompt
+                migrations["fork_prompt_v5"] = True
                 need_save = True
 
             # Форк v4: инструкция покупателю с репостом/временем/кнопкой (если вы её не меняли)

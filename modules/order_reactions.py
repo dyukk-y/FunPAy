@@ -156,6 +156,11 @@ async def confirmed_from_system_message(message) -> None:
         if not parsed:
             return
         order_id, buyer = parsed
+        # 🔐 Текст мог написать кто угодно — сверяем с FunPay, что заказ правда подтверждён
+        from utils.order_verify import verify
+        if await verify(order_id, buyer, states=("CLOSED",), acc=getattr(message, "_palto_acc", None)) is None:
+            logger.warning(f"🔐 «Подтвердил заказ #{order_id}» не подтвердилось на FunPay — игнорирую")
+            return
         from types import SimpleNamespace
         order = SimpleNamespace(id=order_id, buyer_username=buyer, chat_id=getattr(message, "chat_id", None),
                                 price="", description="")
@@ -175,17 +180,24 @@ async def paid_from_system_message(message) -> None:
     Ответ — один раз на заказ (общая отметка с основным путём через ORDER_PAID).
     """
     try:
-        from utils.fp_system import is_system_text, parse_paid
+        from utils.fp_system import parse_paid
         text = getattr(message, "text", "") or ""
-        if getattr(message, "author_id", None) != 0 and not is_system_text(text):
-            return
+        if getattr(message, "author_id", None) != 0:
+            return            # только системные сообщения FunPay (а не текст, который написал покупатель)
         parsed = parse_paid(text)
         if not parsed:
             return
         lot, order_id, buyer = parsed
+        # 🔐 «Без оплаты — ничего»: сверяем с FunPay, что заказ существует, мой и оплачен
+        from utils.order_verify import verify
+        full = await verify(order_id, buyer, acc=getattr(message, "_palto_acc", None))
+        if full is None:
+            logger.warning(f"🔐 «Оплатил заказ #{order_id}» не подтвердилось на FunPay — ничего не делаю")
+            return
         from types import SimpleNamespace
         order = SimpleNamespace(id=order_id, buyer_username=buyer, chat_id=getattr(message, "chat_id", None),
-                                price="", description=lot)
+                                price=getattr(full, "sum", "") or "",
+                                description=getattr(full, "short_description", None) or lot)
         acc = getattr(message, "_palto_acc", None)
         if acc is not None:
             order._palto_acc = acc

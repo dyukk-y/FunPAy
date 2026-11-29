@@ -54,6 +54,8 @@ PUBLISHING = "publishing"
 PUBLISHED = "published"
 FAILED = "failed"
 MANUAL = "manual"          # вы публикуете сами и присылаете ссылку
+PAUSED = "paused"          # покупатель просит отменить заказ — ничего не публикуем, пока вы не решите
+CANCELLED = "cancelled"    # возврат денег — публикации не будет
 ACTIVE_BUYER_STAGES = (COLLECT, CONFIRM)
 
 MAX_IMAGES = 10
@@ -68,8 +70,39 @@ _YES = {"да", "верно", "все верно", "всё верно", "ок", 
         "+", "давай", "да публикуйте", "да все верно", "да всё верно", "отлично", "супер", "yes", "y", "ага", "угу",
         "да верно", "все ок", "всё ок", "да ок", "хорошо", "ладно", "конечно", "можно", "размещайте",
         "выкладывайте", "публикуем", "да публикуй", "да давай", "все отлично", "всё отлично", "идеально"}
-_RESET = {"заново", "сначала", "нет", "сброс", "отмена", "исправить", "не то", "по новой", "нет заново",
+_RESET = {"заново", "сначала", "нет", "сброс", "исправить", "не то", "по новой", "нет заново",
           "начать заново", "переделать", "no"}
+
+# ── Слова-команды покупателя (работают только по оплаченному заказу) ─────────
+_CMD_HELP = {"помощь", "команды", "help", "что можно", "что умеешь", "меню", "инструкция", "что делать",
+             "как это работает", "команда", "список команд"}
+_CMD_STATUS = {"статус", "где пост", "когда пост", "когда опубликуете", "когда выйдет", "что с постом",
+               "где мой пост", "опубликовали", "есть новости", "когда будет", "когда выложите", "ну что",
+               "статус заказа", "что по посту"}
+_CMD_SHOW = {"пост", "показать", "покажи", "предпросмотр", "как выглядит", "покажи пост", "показать пост",
+             "мой пост", "посмотреть"}
+_CMD_NOPHOTO = {"без фото", "удалить фото", "убрать фото", "удали фото", "убери фото", "без картинки",
+                "без фотографии", "фото не надо", "фото не нужно", "без фотки"}
+_CMD_NOW = {"опубликуйте сейчас", "как можно скорее", "побыстрее", "поскорее", "прямо сейчас", "без времени",
+            "в любое время", "сразу", "можно сразу", "сейчас опубликуйте", "асап", "asap"}
+_CMD_LINK = {"ссылка", "ссылку", "дайте ссылку", "где ссылка", "скинь ссылку", "пришлите ссылку", "скиньте ссылку",
+             "ссылку на пост", "ссылка на пост"}
+_CMD_CANCEL = {"отмена", "отменить", "отменить заказ", "отмена заказа", "отмените заказ", "отмените",
+               "верните деньги", "возврат", "возврат денег", "хочу вернуть деньги", "хочу отменить"}
+
+BUYER_HELP = (
+    "🤖 Я помогу с вашей рекламой — просто напишите слово:\n"
+    "• «готово» — показать, как будет выглядеть пост\n"
+    "• «да» — опубликовать пост\n"
+    "• «заново» — собрать пост заново\n"
+    "• «без фото» — убрать фото из поста\n"
+    "• «завтра в 18:00» — выбрать время («как можно скорее» — сразу)\n"
+    "• «пост» — показать пост ещё раз\n"
+    "• «статус» — где сейчас ваш пост\n"
+    "• «ссылка» — ссылка на опубликованный пост\n"
+    "• «отменить заказ» — передать продавцу просьбу об отмене\n"
+    "Любой вопрос просто напишите — продавец ответит здесь же 🙂"
+)
 
 # «Хорошо, сейчас пришлю», «Спасибо», «Ок» — вежливые ответы, не текст поста
 _ACK_WORDS = {"хорошо", "ок", "окей", "ok", "ладно", "понял", "поняла", "понятно", "спасибо", "благодарю", "сейчас",
@@ -188,6 +221,26 @@ def buyer_order_for_chat(chat_id) -> Optional[dict]:
         if _post(e).get("stage") in ACTIVE_BUYER_STAGES + (QUEUED, APPROVAL):
             return e
     return None
+
+
+def order_for_commands(chat_id) -> Optional[dict]:
+    """Заказ, к которому относятся слова-команды покупателя: активный, иначе самый свежий в этом чате."""
+    e = buyer_order_for_chat(chat_id)
+    if e:
+        return e
+    with ad._lock:
+        items = [x for x in ad._load().values() if str(x.get("chat_id")) == str(chat_id)
+                 and x.get("status") != "confirmed"]
+    return sorted(items, key=lambda x: x.get("ts", 0))[-1] if items else None
+
+
+def is_buyer_command(text: str, chat_id) -> bool:
+    """Слово-команда по заказу в этом чате (автоответчик и подсказки на такое не отвечают)."""
+    c = _cmd(text)
+    if not c or not order_for_commands(chat_id):
+        return False
+    sets = _CMD_HELP | _CMD_STATUS | _CMD_SHOW | _CMD_NOPHOTO | _CMD_NOW | _CMD_LINK | _CMD_CANCEL
+    return c in {w.replace("ё", "е") for w in sets}
 
 
 def chats_collecting() -> set:
@@ -498,6 +551,13 @@ async def on_new_message(message) -> None:
             return
         if is_system_text(text):
             return
+        # Слова-команды покупателя: «помощь», «статус», «ссылка», «отменить заказ»… (по любому его заказу)
+        ce = order_for_commands(chat_id)
+        if ce and text and not getattr(message, "image_link", None) and _cmd(text):
+            async with _locks[ce["order_id"]]:
+                ce = ad.get(ce["order_id"])
+                if ce and await _buyer_command(ce, message, text):
+                    return
         e = buyer_order_for_chat(chat_id)
         if not e:
             # ID чата заказа не определился («users-…») — ищем заказ по нику покупателя
@@ -517,6 +577,170 @@ async def on_new_message(message) -> None:
                 await _handle_buyer(e, message)
     except Exception as ex:
         logger.exception(f"ad_autopost.on_new_message: {ex}")
+
+
+def _buyer_status(e: dict) -> str:
+    """Где сейчас заказ — человеческими словами для покупателя."""
+    p = e.get("post")
+    if not p:   # ручной режим
+        if e.get("status") == ad.SENT:
+            return f"Ваш пост опубликован ✅ {e.get('link', '')}"
+        return "Продавец готовит публикацию — пришлю ссылку, как только пост выйдет 🙂"
+    p = _post(e)
+    st = p.get("stage")
+    if st == COLLECT:
+        if post_text(p) or p["images"] or p.get("kind") == "repost":
+            got = []
+            if post_text(p):
+                got.append(f"текст ({len(post_text(p))} символов)")
+            if p["images"]:
+                got.append(f"фото: {len(p['images'])}")
+            if p.get("kind") == "repost":
+                got.append("ссылку для репоста")
+            return f"Уже получил: {', '.join(got)}. Когда всё — напишите «готово» 🙂"
+        return "Жду текст поста 🙂 Пришлите его сюда (и фото, если нужно), затем напишите «готово»."
+    when = f" Публикация: {_fmt_ts(p['want_at'])} по МСК." if p.get("want_at") else ""
+    return {
+        PENDING: "Сначала публикуем ваш предыдущий пост, затем займёмся этим 🙂",
+        CONFIRM: "Пост готов — жду вашего «да», чтобы опубликовать 🙂 «пост» — показать его ещё раз." + when,
+        READY: "Публикую прямо сейчас ⏳",
+        PUBLISHING: "Публикую прямо сейчас ⏳",
+        APPROVAL: "Пост у продавца на проверке — опубликую в ближайшее время 🙂" + when,
+        QUEUED: f"Пост в очереди — опубликую {_fmt_ts(p.get('publish_at', time.time()))} по МСК 🙂",
+        FAILED: "Публикация немного задерживается — опубликую в ближайшее время и сразу пришлю ссылку 🙏",
+        MANUAL: "Продавец публикует ваш пост — пришлю ссылку сразу после публикации 🙂",
+        PAUSED: "Публикация приостановлена — продавец скоро ответит по поводу отмены.",
+        CANCELLED: "Заказ отменён — публикации не будет.",
+        PUBLISHED: (f"Ваш пост опубликован ✅ {p.get('link', '')}"
+                    + (f"\nРазмещение до {_fmt_ts(p['delete_at'])} по МСК." if p.get("delete_at") and not p.get("deleted") else "")
+                    + ("\nСрок размещения закончился." if p.get("deleted") else "")),
+    }.get(st, "Работаю над вашим заказом 🙂")
+
+
+async def _buyer_command(e: dict, message, text: str) -> bool:
+    """Обработать слово-команду покупателя. True — команда распознана (дальше не обрабатываем)."""
+    oid = e["order_id"]
+    p = _post(e) if e.get("post") else None
+    st = p.get("stage") if p else None
+    key = _msg_key(message)
+    if p is not None:
+        if key in p["seen"]:
+            return True
+    def seen():
+        if p is not None:
+            p["seen"] = (p["seen"] + [key])[-300:]
+            _save_post(oid, p)
+
+    if _is(_CMD_HELP, text):
+        seen()
+        await ad._send_to_buyer(e, BUYER_HELP)
+        return True
+    if _is(_CMD_STATUS, text):
+        seen()
+        await ad._send_to_buyer(e, _buyer_status(e))
+        return True
+    if _is(_CMD_LINK, text):
+        seen()
+        link = (p or {}).get("link") or (e.get("link") if e.get("status") == ad.SENT else "")
+        await ad._send_to_buyer(e, f"Ссылка на ваш пост: {link}" if link else
+                                "Пост ещё не опубликован — пришлю ссылку сразу после публикации 🙂")
+        return True
+    if _is(_CMD_CANCEL, text):
+        seen()
+        if p is not None and st in IN_FLIGHT + (MANUAL,):
+            p.update(prev_stage=st, stage=PAUSED, stage_ts=time.time())
+            _save_post(oid, p)
+        await ad._send_to_buyer(e, "Передал продавцу вашу просьбу об отмене — он ответит здесь в ближайшее время. "
+                                   "Публикацию пока приостановил 🙏")
+        await _notify_admin(f"🚫 <b>Покупатель {html.escape(e.get('buyer') or '?')} просит отменить заказ #{oid}</b>\n"
+                            f"🛒 {html.escape(e.get('lot') or '')}\n"
+                            + ("Публикация приостановлена. Если отменяете — сделайте возврат на FunPay "
+                               "(бот сам всё остановит). Если нет — нажмите «▶️ Продолжить»."
+                               if p is not None and p.get("stage") == PAUSED else
+                               "Пост уже опубликован — при возврате удалите его кнопкой «🗑 Удалить пост»."),
+                            _kb_paused(oid) if p is not None and p.get("stage") == PAUSED else _kb_post(oid))
+        return True
+    if p is None or st not in (COLLECT, CONFIRM, QUEUED, APPROVAL):
+        return False
+    if _is(_CMD_SHOW, text):
+        seen()
+        if post_text(p) or p["images"] or p.get("kind") == "repost":
+            await ad._send_to_buyer(e, _preview_text(e, p))
+        else:
+            await ad._send_to_buyer(e, "Пост пока пустой 🙂 Пришлите текст (и фото, если нужно), затем «готово».")
+        return True
+    if _is(_CMD_NOPHOTO, text) and st in (COLLECT, CONFIRM):
+        seen()
+        had = len(p["images"])
+        p["images"] = []
+        _save_post(oid, p)
+        if st == CONFIRM:
+            await _show_preview(e, p, updated=True)
+        else:
+            await ad._send_to_buyer(e, f"Убрал фото ({had}) 🙂" if had else "Фото в посте и так нет 🙂")
+        return True
+    if _is(_CMD_NOW, text) and st in (COLLECT, CONFIRM, QUEUED):
+        seen()
+        p.pop("want_at", None)
+        _save_post(oid, p)
+        if st == QUEUED:
+            p.update(stage=READY, stage_ts=time.time())
+            _save_post(oid, p)
+            _spawn(request_publish(oid))
+            await ad._send_to_buyer(e, "Хорошо, опубликую как можно скорее 🙂")
+        else:
+            await ad._send_to_buyer(e, "Хорошо, опубликую сразу после вашего «да» 🙂")
+        return True
+    return False
+
+
+async def resume(order_id: str) -> bool:
+    """Вы решили не отменять — продолжаем с того места, где остановились."""
+    e = ad.get(order_id)
+    if not e:
+        return False
+    p = _post(e)
+    if p.get("stage") != PAUSED:
+        return False
+    prev = p.pop("prev_stage", COLLECT)
+    p.update(stage=prev, stage_ts=time.time())
+    _save_post(order_id, p)
+    if prev in (READY, QUEUED, APPROVAL, FAILED):
+        _spawn(request_publish(order_id, approved=prev != APPROVAL))
+    await ad._send_to_buyer(e, "Продолжаем работу над вашим постом 🙂 " + _buyer_status(e))
+    return True
+
+
+async def cancel_order(order_id: str, reason: str = "возврат денег") -> None:
+    """Возврат: ничего не публикуем; опубликованный пост — на ваше решение."""
+    e = ad.get(order_id)
+    if not e or not e.get("post"):
+        if e:
+            ad.forget_order(order_id)
+        return
+    p = _post(e)
+    if p.get("stage") == PUBLISHED and not p.get("deleted"):
+        await _notify_admin(f"↩️ По заказу #{order_id} сделан возврат, а пост уже в канале: {html.escape(p.get('link', ''))}\n"
+                            "Удалить его?", _kb_post(order_id))
+        return
+    if p.get("stage") in (CANCELLED,):
+        return
+    p.update(stage=CANCELLED, stage_ts=time.time())
+    p.pop("publish_at", None)
+    _save_post(order_id, p)
+    ad.update(order_id, status="confirmed")
+    logger.info(f"ad_autopost: заказ #{order_id} отменён ({reason}) — публикации не будет")
+    await _notify_admin(f"↩️ Заказ #{order_id} ({html.escape(e.get('buyer') or '?')}): {html.escape(reason)} — "
+                        "публикация отменена.", None)
+    await _start_next_in_chat(e.get("chat_id"))
+
+
+@event_bus.on(Event.ORDER_REFUNDED)
+async def on_refund(order) -> None:
+    try:
+        await cancel_order(str(getattr(order, "id", "") or ""))
+    except Exception as ex:
+        logger.exception(f"ad_autopost.on_refund: {ex}")
 
 
 async def _handle_buyer(e: dict, message) -> None:
@@ -879,6 +1103,14 @@ async def _do_publish(order_id: str) -> None:
     if not e:
         return
     p = _post(e)
+    # 🔐 Перед публикацией: заказ не возвращён? (не смогли проверить — заказ уже проверен при оплате)
+    try:
+        from utils.order_verify import is_refunded
+        if await is_refunded(order_id, e.get("acc")):
+            await cancel_order(order_id, "заказ возвращён на FunPay")
+            return
+    except Exception as ex:
+        logger.debug(f"ad_autopost: проверка возврата #{order_id}: {ex}")
     if _is_story(e):
         await _story_to_admin(order_id)
         return
@@ -1261,6 +1493,10 @@ def _kb_post(order_id: str, queued: bool = False):
                  _btn("🗑 Удалить пост", f"ap:del:{order_id}")]])
 
 
+def _kb_paused(order_id: str):
+    return _kb([[_btn("▶️ Продолжить", f"ap:resume:{order_id}"), _btn("✍️ Опубликую сам", f"ap:manual:{order_id}")]])
+
+
 def _kb_failed(order_id: str):
     return _kb([[_btn("🔁 Повторить", f"ap:go:{order_id}"), _btn("✍️ Опубликую сам", f"ap:manual:{order_id}")]])
 
@@ -1291,4 +1527,6 @@ def stage_line(e: dict) -> str:
         PUBLISHED: f"📣 Опубликован: {p.get('link', '')}" + (" (удалён)" if p.get("deleted") else ""),
         FAILED: f"❌ Не опубликован: {p.get('fail_reason', '')}",
         MANUAL: "✍️ Публикуете вы — пришлите ссылку на пост",
+        PAUSED: "⏸ Покупатель просит отменить — публикация приостановлена",
+        CANCELLED: "↩️ Возврат — публикации не будет",
     }.get(st, "")

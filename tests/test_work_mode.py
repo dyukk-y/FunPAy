@@ -63,5 +63,5 @@ def test_back_to_auto_new_orders_are_automatic(env):
     wm.apply(wm.MANUAL)
     wm.apply(wm.AUTO)
     env.pay("AUT00001", "Пост 24ч")
-    env.buyer("Пост"); env.buyer("готово"); env.buyer("да")
+    env.buyer("Реклама нашего канала"); env.buyer("готово"); env.buyer("да")
     assert len(env.bot.channel_posts()) == 1

@@ -115,3 +115,13 @@ async def ap_check(c: types.CallbackQuery, state: FSMContext) -> None:
     await c.answer(msg[:190], show_alert=True)
     from bot.handlers.ad_orders import ad_menu
     await ad_menu(c, state)
+
+
+@router.callback_query(F.data.startswith("ap:resume:"))
+async def ap_resume(c: types.CallbackQuery) -> None:
+    if not await _ok(c):
+        return
+    ok = await ap.resume(_oid(c))
+    if ok:
+        await _strip_kb(c)
+    await c.answer("▶️ Продолжаю" if ok else "Заказ не на паузе", show_alert=not ok)

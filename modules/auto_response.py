@@ -32,6 +32,9 @@ async def handle_new_message(message) -> None:
         from modules.ad_orders import chats_waiting_post
         if str(getattr(message, "chat_id", "")) in chats_waiting_post():
             return
+        from modules.ad_autopost import is_buyer_command
+        if is_buyer_command(getattr(message, "text", "") or "", getattr(message, "chat_id", "")):
+            return  # «статус», «ссылка», «помощь»… — отвечает бот заказа рекламы
     except Exception:
         pass
 
