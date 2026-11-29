@@ -81,6 +81,22 @@ _ACK_WORDS = {"хорошо", "ок", "окей", "ok", "ладно", "поня�
 _ABOVE = re.compile(r"(выше|уже отправ|я же отправ|отправлял|отправляла|скинул|скинула|прислал выше|присылал|"
                     r"в чате выше|сообщением выше|above)", re.I)
 
+# Ссылка на конкретный пост публичного канала: t.me/channel/123 (а также t.me/s/channel/123)
+_POST_LINK = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/(?:s/)?(?P<name>[A-Za-z][A-Za-z0-9_]{3,})/(?P<id>\d+)"
+                        r"(?:\?\S*)?", re.I)
+_PRIVATE_LINK = re.compile(r"(?:https?://)?t\.me/c/\d+/\d+", re.I)
+_NOT_CHANNELS = {"joinchat", "addstickers", "share", "proxy", "socks", "addlist", "iv", "boost"}
+_REPOST_WORDS = re.compile(r"репост|перешл|пересл|переслать|перекин|forward|repost", re.I)
+# «Кнопка: Подписаться — https://t.me/…» — кнопка-ссылка под постом
+_BUTTON_LINE = re.compile(r"^\s*(?:кнопк[аиу]?|button)\s*[:\-—–]\s*(?P<text>.+?)\s*[-—–|:]\s*"
+                          r"(?P<url>(?:https?://|t\.me/)\S+)\s*$", re.I)
+# «завтра в 18:00», «опубликуйте в 15.30», «сегодня в 20», «через 2 часа»
+_TIME_HINT = re.compile(r"опубл|выл|выкла|постав|размест|разме|время|сегодня|завтра|послезавтра|можно|пожалуйста|"
+                        r"через|утром|вечером|\bв\s*\d", re.I)
+_TIME_AT = re.compile(r"(?:(?P<day1>сегодня|завтра|послезавтра)\s*)?(?:в|к|на|около)?\s*(?P<h>\d{1,2})"
+                      r"(?:[:.](?P<m>\d{2})|\s*(?:час\w*|ч)\b)?(?:\s*(?P<day2>сегодня|завтра|послезавтра))?(?!\d)", re.I)
+_TIME_IN = re.compile(r"через\s*(?P<n>\d{1,2})\s*(?:час\w*|ч\b)", re.I)
+
 _locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _tasks: set = set()
 _channel_cache = {"ts": 0.0, "ok": False, "msg": "", "bot_id": None}
@@ -152,7 +168,7 @@ def post_text(p: dict) -> str:
 
 
 def _final_text(p: dict) -> str:
-    text = post_text(p)
+    text = split_buttons(post_text(p))[0]
     footer = (cfg().footer or "").strip()
     if footer:
         text = f"{text}\n\n{footer}" if text else footer
@@ -282,7 +298,16 @@ async def begin(order_id: str) -> None:
                 await _show_preview(e, p, prefilled=True)
                 logger.info(f"ad_autopost: заказ #{order_id} — нашёл пост в чате до оплаты, жду «да»")
                 return
-            await ad._send_to_buyer(e, cfg().prompt)
+            if _is_repost_lot(e):
+                prompt = ("Спасибо за покупку! 🙌\nПришлите сюда ссылку на пост, который нужно переслать в канал "
+                          "(например https://t.me/ваш_канал/123). Если нужно опубликовать в другое время — "
+                          "напишите, например, «завтра в 18:00».")
+            elif _is_story(e):
+                prompt = ("Спасибо за покупку! 🙌\nПришлите сюда текст и картинку для рекламы в истории. "
+                          "Когда всё отправите, напишите «готово».")
+            else:
+                prompt = cfg().prompt
+            await ad._send_to_buyer(e, prompt)
             logger.info(f"ad_autopost: заказ #{order_id} — жду пост от покупателя в чате")
     except Exception as ex:
         logger.exception(f"ad_autopost.begin: {ex}")
@@ -350,6 +375,81 @@ def _is_ack(text: str) -> bool:
         return False
     words = re.findall(r"[a-zа-яё]+", t.lower().replace("ё", "е"))
     return bool(words) and all(w in _ACK_WORDS for w in words)
+
+
+def repost_request(text: str, repost_lot: bool = False) -> Optional[dict]:
+    """Покупатель просит репост: прислал ссылку на пост (одну, или со словами «репост/перешлите»)."""
+    m = _POST_LINK.search(text or "")
+    if not m or m.group("name").lower() in _NOT_CHANNELS:
+        return None
+    rest = (text or "").replace(m.group(0), " ")
+    if repost_lot or _REPOST_WORDS.search(text) or not re.search(r"[A-Za-zА-Яа-яЁё0-9]{3,}", rest):
+        name, mid = m.group("name"), int(m.group("id"))
+        return {"chat": "@" + name, "id": mid, "link": f"https://t.me/{name}/{mid}"}
+    return None
+
+
+def is_private_post_link(text: str) -> bool:
+    t = (text or "").strip()
+    return bool(_PRIVATE_LINK.search(t)) and len(t) <= 120
+
+
+def time_request(text: str, now: Optional[float] = None) -> Optional[float]:
+    """«Опубликуйте завтра в 18:00» → время (МСК). Только короткие сообщения-просьбы, не текст поста."""
+    t = (text or "").strip().lower().replace("ё", "е")
+    if not t or len(t) > 70 or "\n" in t or not _TIME_HINT.search(t):
+        return None
+    now = now or time.time()
+    m = _TIME_IN.search(t)
+    if m:
+        return now + int(m.group("n")) * 3600
+    m = _TIME_AT.search(t)
+    if not m:
+        return None
+    # Это просьба, а не текст поста: есть «опубликуйте/поставьте/можно…» или кроме времени почти ничего нет
+    verbs = re.search(r"опубл|выл|выкла|постав|размест|время|можно|пожалуйста|хочу|нужно|надо|давайте|сможете", t)
+    rest = re.sub(r"сегодня|завтра|послезавтра|утром|вечером|днем|около|примерно", " ", t.replace(m.group(0), " "))
+    if not verbs and re.findall(r"[a-zа-я]{2,}|\d+%", rest):
+        return None
+    h, mi = int(m.group("h")), int(m.group("m") or 0)
+    if h < 12 and re.search(r"вечер|дня\b|после обеда|pm", t):
+        h += 12                          # «в 9 вечера» → 21:00
+    if h > 23 or mi > 59 or (not m.group("m") and "час" not in m.group(0) and not m.group("day1")
+                             and not m.group("day2") and not re.search(r"\bв\s*\d", t)):
+        return None
+    day = (m.group("day1") or m.group("day2") or "").lower()
+    base = datetime.fromtimestamp(now, MSK)
+    dt = base.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if day == "завтра":
+        dt += timedelta(days=1)
+    elif day == "послезавтра":
+        dt += timedelta(days=2)
+    elif not day and dt.timestamp() <= now:
+        dt += timedelta(days=1)          # «в 10:00», а уже 15:00 — значит завтра
+    if dt.timestamp() <= now:
+        return None
+    return dt.timestamp()
+
+
+def split_buttons(text: str) -> Tuple[str, List[Tuple[str, str]]]:
+    """Строки «Кнопка: Текст — ссылка» → кнопки под постом (и убираются из текста)."""
+    buttons, lines = [], []
+    for line in (text or "").split("\n"):
+        m = _BUTTON_LINE.match(line)
+        if m and len(buttons) < 5:
+            url = m.group("url")
+            buttons.append((m.group("text").strip()[:60], url if url.lower().startswith("http") else "https://" + url))
+        else:
+            lines.append(line)
+    return "\n".join(lines).strip(), buttons
+
+
+def _is_story(e: dict) -> bool:
+    return (e.get("where") or "") == "в истории"
+
+
+def _is_repost_lot(e: dict) -> bool:
+    return bool(re.search(r"репост|repost|пересыл", e.get("lot") or "", re.I))
 
 
 def _is_question(text: str) -> bool:
@@ -429,7 +529,7 @@ async def _handle_buyer(e: dict, message) -> None:
     text = (getattr(message, "text", "") or "").strip()
     image = _abs_url(getattr(message, "image_link", None))
     stage = p.get("stage")
-    has_content = bool(post_text(p) or p["images"])
+    has_content = bool(post_text(p) or p["images"] or p.get("kind") == "repost")
 
     # Пост уже в очереди / на проверке: можно только начать заново, остальное — обычная переписка
     if stage in (QUEUED, APPROVAL):
@@ -456,6 +556,16 @@ async def _handle_buyer(e: dict, message) -> None:
                                        "(и фото, если нужно), затем напишите «готово».")
         return
 
+    if text and not image and stage in (COLLECT, CONFIRM):
+        # Просьба о времени публикации: «завтра в 18:00»
+        want = time_request(text)
+        if want:
+            p["want_at"] = want
+            _save_post(oid, p)
+            tail = " Если пост готов — напишите «да»." if stage == CONFIRM else ""
+            await ad._send_to_buyer(e, f"Хорошо, опубликую {_fmt_ts(want)} по МСК 🙂{tail}")
+            return
+
     # Короткий вопрос — не часть поста (вы увидите его в уведомлении и ответите сами)
     if text and not image and stage == COLLECT and _is_question(text):
         _save_post(oid, p)
@@ -465,6 +575,20 @@ async def _handle_buyer(e: dict, message) -> None:
             await ad._send_to_buyer(e, "Пришлите, пожалуйста, сам текст поста (и фото, если нужно), затем "
                                        "напишите «готово» 🙂 На вопрос ответит продавец здесь же.")
         return
+
+    if text and not image and stage in (COLLECT, CONFIRM):
+        # Ссылка на пост закрытого канала — переслать не получится
+        if is_private_post_link(text) and not post_text(p):
+            _save_post(oid, p)
+            await ad._send_to_buyer(e, "Это ссылка на пост в закрытом канале — переслать его не получится 🙈 "
+                                       "Пришлите ссылку на пост в открытом канале или просто текст и фото поста.")
+            return
+        # Репост: ссылка на пост в открытом канале
+        rp = repost_request(text, _is_repost_lot(e))
+        if rp and not _is_story(e):
+            p.update(kind="repost", repost=rp, texts=[], images=[], prefilled=False)
+            await _show_preview(e, p, updated=stage == CONFIRM)
+            return
 
     # «…текст поста\nготово» — служебное слово в конце сообщения
     tail_done = False
@@ -520,6 +644,9 @@ async def _handle_buyer(e: dict, message) -> None:
     if text:
         p["texts"].append(text)
         added = True
+    if added and p.get("kind") == "repost":
+        p["kind"] = "post"          # прислали текст/фото — значит, обычный пост, а не репост
+        p.pop("repost", None)
     if not added:
         _save_post(oid, p)
         return
@@ -553,19 +680,28 @@ def _limits_problem(p: dict) -> Optional[str]:
 
 
 def _preview_text(e: dict, p: dict, updated: bool = False, prefilled: bool = False) -> str:
-    text = post_text(p)
+    text, buttons = split_buttons(post_text(p))
     d = _duration(e)
     head = "Обновил пост 👇" if updated else "Проверьте, пожалуйста, пост 👇"
-    lines = [head, "", "———"]
-    lines.append(text or "(без текста — только фото)")
-    lines.append("———")
-    if p["images"]:
-        lines.append(f"📷 Фото: {len(p['images'])} шт.")
+    lines = [head, ""]
+    if p.get("kind") == "repost":
+        lines.append(f"🔁 Репост поста: {p['repost']['link']}")
+        lines.append("(пост будет переслан в канал целиком, с подписью «Переслано из…»)")
+    else:
+        lines += ["———", text or "(без текста — только фото)", "———"]
+        if p["images"]:
+            lines.append(f"📷 Фото: {len(p['images'])} шт.")
+        for bt, url in buttons:
+            lines.append(f"🔘 Кнопка под постом: «{bt}» → {url}")
+    if p.get("want_at"):
+        lines.append(f"🕒 Публикация: {_fmt_ts(p['want_at'])} МСК")
+    if _is_story(e):
+        lines.append("📲 Это реклама в истории — опубликую историю и пришлю вам ссылку")
     if d:
         place = f"{'реклама в истории' if d.where == 'в истории' else 'в канале'}: {ad_duration.human(d.hours, d.unit)}"
         lines.append(f"⏱ Размещение {place}" + (f", топ {d.top_hours} ч" if d.top_hours else "")
                      + (", с закрепом" if d.pin else ""))
-    lines += ["", "Всё верно? Напишите «да» — и я опубликую пост."]
+    lines += ["", "Всё верно? Напишите «да» — и я опубликую."]
     lines.append("Если пост другой — просто пришлите новый текст (и фото)." if prefilled
                  else "Чтобы начать заново — напишите «заново».")
     return "\n".join(lines)
@@ -621,6 +757,10 @@ def planned_time(order_id: str) -> Tuple[float, str]:
             top = int(x.get("top_hours") or 0) * 3600
             windows.append((px["publish_at"], px["publish_at"] + max(top, 60), "перед вами в очереди другой рекламный пост"))
     when, reason = now, ""
+    e = ad.get(order_id) or {}
+    want = _post(e).get("want_at") if e else None
+    if want and want > now:
+        when, reason = want, "по вашей просьбе"
     for _ in range(50):
         moved = False
         for a, b, why in windows:
@@ -647,7 +787,7 @@ async def request_publish(order_id: str, approved: bool = False, now: bool = Fal
             p = _post(e)
             if p.get("stage") in (PUBLISHING, PUBLISHED):
                 return
-            if not (post_text(p) or p["images"]):
+            if not (post_text(p) or p["images"] or p.get("kind") == "repost"):
                 return
             if cfg().require_approval and not approved:
                 p.update(stage=APPROVAL, stage_ts=time.time())
@@ -695,11 +835,15 @@ async def _download(url: str) -> Optional[bytes]:
         return None
 
 
-async def _send_post(text: str, images: List[Tuple[str, bytes]]) -> List[int]:
+async def _send_post(text: str, images: List[Tuple[str, bytes]], buttons=None) -> List[int]:
     """Публикует пост в канал. → id сообщений (первое — ссылка на пост)."""
-    from aiogram.types import BufferedInputFile, InputMediaPhoto, LinkPreviewOptions
+    from aiogram.types import (BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+                               LinkPreviewOptions)
     bot, ch = _bot(), cfg().channel_id
     plain = {"parse_mode": None}
+    if buttons:
+        plain["reply_markup"] = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=t, url=u)] for t, u in buttons])
     if not images:
         m = await bot.send_message(ch, text, **plain)
         return [m.message_id]
@@ -718,6 +862,7 @@ async def _send_post(text: str, images: List[Tuple[str, bytes]]) -> List[int]:
             m1 = await bot.send_photo(ch, files[0], **plain)
             m2 = await bot.send_message(ch, text, **plain)
             return [m1.message_id, m2.message_id]
+    plain.pop("reply_markup", None)    # у альбома в Telegram кнопок быть не может
     caption_fits = len(text) <= MAX_CAPTION
     media = [InputMediaPhoto(media=f, caption=(text or None) if (i == 0 and caption_fits) else None, parse_mode=None)
              for i, f in enumerate(files)]
@@ -734,9 +879,15 @@ async def _do_publish(order_id: str) -> None:
     if not e:
         return
     p = _post(e)
+    if _is_story(e):
+        await _story_to_admin(order_id)
+        return
     ok, ch_msg = await channel_status(force=True)
     if not ok:
         await _fail(order_id, ch_msg)
+        return
+    if p.get("kind") == "repost":
+        await _publish_repost(order_id)
         return
     images, lost = [], 0
     for url in p["images"]:
@@ -753,7 +904,7 @@ async def _do_publish(order_id: str) -> None:
     ids, last_err = None, ""
     for attempt in range(3):
         try:
-            ids = await _send_post(text, images)
+            ids = await _send_post(text, images, split_buttons(post_text(p))[1])
             break
         except TelegramRetryAfter as ex:
             await asyncio.sleep(min(int(getattr(ex, "retry_after", 5)) + 1, 60))
@@ -765,7 +916,16 @@ async def _do_publish(order_id: str) -> None:
     if not ids:
         await _fail(order_id, last_err or "Telegram не принял пост")
         return
+    notes = []
+    if split_buttons(post_text(p))[1] and len(images) > 1:
+        notes.append("⚠️ К альбому Telegram не даёт добавить кнопки — кнопки не добавлены")
+    await _after_published(order_id, ids, lost, notes)
 
+
+async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: Optional[List[str]] = None) -> None:
+    """Пост в канале: закреп, удаление по сроку, топ, ссылка покупателю, карточка вам."""
+    e = ad.get(order_id)
+    p = _post(e)
     now = time.time()
     d = _duration(e)
     link = link_for(ids[0])
@@ -791,7 +951,7 @@ async def _do_publish(order_id: str) -> None:
     buyer_note = {"sent": "Покупателю отправлены ссылка и срок ✅",
                   "need_duration": "⏱ Не нашёл срок размещения — укажите его, и я напишу покупателю"}.get(
         status, f"⚠️ Ссылку покупателю отправить не удалось: {html.escape(info)}")
-    extra = []
+    extra = list(notes or [])
     if lost:
         extra.append(f"⚠️ Не удалось скачать фото: {lost} шт.")
     if p.get("delete_at"):
@@ -809,6 +969,59 @@ async def _do_publish(order_id: str) -> None:
     await _start_next_in_chat(e.get("chat_id"))
 
 
+async def _publish_repost(order_id: str) -> None:
+    """Репост: пересылаем пост покупателя в канал (с подписью «Переслано из…»)."""
+    e = ad.get(order_id)
+    p = _post(e)
+    rp = p["repost"]
+    try:
+        m = await _bot().forward_message(cfg().channel_id, from_chat_id=rp["chat"], message_id=int(rp["id"]))
+    except Exception as ex:
+        p = _post(ad.get(order_id) or e)
+        p["retries"] = MAX_AUTO_RETRIES          # повторять бессмысленно: канал закрытый / пересылка запрещена
+        _save_post(order_id, p)
+        await _fail(order_id, f"не получилось переслать {rp['link']} — канал закрытый, пересылка запрещена или "
+                              f"бот не видит этот пост ({type(ex).__name__}). Сделайте репост вручную и пришлите "
+                              "мне ссылку на него.")
+        return
+    await _after_published(order_id, [m.message_id], lost=0)
+
+
+async def _story_to_admin(order_id: str) -> None:
+    """Реклама в истории: Telegram не даёт ботам публиковать истории — готовим всё для вас."""
+    e = ad.get(order_id)
+    p = _post(e)
+    p.update(stage=MANUAL, stage_ts=time.time(), story=True)
+    _save_post(order_id, p)
+    await ad._send_to_buyer(e, "Спасибо! 🙌 Историю опубликую в ближайшее время и сразу пришлю ссылку.")
+    text = _final_text(p)
+    card = (f"📲 <b>Реклама в истории</b> — заказ #{order_id} ({html.escape(e.get('buyer') or '?')})\n"
+            "Telegram не даёт ботам публиковать истории, поэтому её публикуете вы:\n"
+            "1. Сохраните картинку (пришлю ниже) и текст.\n2. Опубликуйте историю в канале.\n"
+            "3. Пришлите мне ссылку на историю (t.me/канал/s/…) — я отправлю её покупателю со сроком.\n\n"
+            + (f"<code>{html.escape(text[:3000])}</code>" if text else "(текста нет)"))
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    await _notify_admin(card, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="🔗 Прислать ссылку на историю", callback_data=f"ad:link:{order_id}")]]))
+    await _send_images_to_admins(p["images"])
+
+
+async def _send_images_to_admins(urls: List[str]) -> None:
+    from aiogram.types import BufferedInputFile
+    from config.settings import config_manager as cm
+    bot = _bot()
+    for url in urls[:MAX_IMAGES]:
+        data = await _download(url)
+        for uid in cm.settings.telegram.admin_ids:
+            try:
+                if data:
+                    await bot.send_photo(uid, BufferedInputFile(data, filename="story.jpg"))
+                else:
+                    await bot.send_message(uid, f"Картинка: {url}", parse_mode=None)
+            except Exception as ex:
+                logger.debug(f"ad_autopost: картинка админу {uid}: {ex}")
+
+
 async def _fail(order_id: str, reason: str) -> None:
     e = ad.get(order_id)
     if not e:
@@ -817,7 +1030,9 @@ async def _fail(order_id: str, reason: str) -> None:
     p.update(stage=FAILED, fail_reason=reason, stage_ts=time.time(), retries=int(p.get("retries", 0)) + 1)
     _save_post(order_id, p)
     logger.error(f"ad_autopost: пост #{order_id} не опубликован: {reason}")
-    if p["retries"] == 1:
+    if not p.get("buyer_told_delay"):
+        p["buyer_told_delay"] = True
+        _save_post(order_id, p)
         await ad._send_to_buyer(e, "Публикация немного задерживается — опубликую в ближайшее время и сразу "
                                    "пришлю ссылку 🙏")
     await _notify_admin(f"❌ <b>Пост по заказу #{order_id} не опубликован</b>\n{html.escape(reason)}\n\n"

@@ -58,6 +58,12 @@ class FakeBot:
     async def unpin_chat_message(self, chat_id, message_id=None, **kw):
         self.calls.append(("unpin", chat_id, message_id))
 
+    async def forward_message(self, chat_id, from_chat_id, message_id, **kw):
+        if getattr(self, "forward_fails", False):
+            raise RuntimeError("Bad Request: message can't be forwarded")
+        self.calls.append(("forward", chat_id, from_chat_id, message_id))
+        return self._msg()
+
     async def delete_messages(self, chat_id, ids):
         self.calls.append(("delete", chat_id, list(ids)))
 
@@ -65,7 +71,8 @@ class FakeBot:
         self.calls.append(("delete1", chat_id, mid))
 
     def channel_posts(self):
-        return [c for c in self.calls if c[0] in ("send_message", "send_photo", "send_media_group") and c[1] == CHANNEL]
+        return [c for c in self.calls if c[0] in ("send_message", "send_photo", "send_media_group", "forward")
+                and c[1] == CHANNEL]
 
 
 class FakeAccount:
@@ -466,3 +473,100 @@ def test_public_channel_link(env, monkeypatch):
     env.pay("PUB00001", "Пост 24ч")
     env.buyer("Текст"); env.buyer("готово"); env.buyer("да")
     assert fp_texts(env)[-1].startswith("https://t.me/mychannel/10 — реклама в канале.")
+
+
+# ─── Репост, история, время, кнопки ──────────────────────────────────────────
+
+def test_repost(env):
+    env.pay("RPT00001", "Репост в канал 1/24 с закрепом")
+    assert "ссылку на пост, который нужно переслать" in fp_texts(env)[-1]
+    env.buyer("https://t.me/buyerchan/321")
+    preview = fp_texts(env)[-1]
+    assert "Репост поста: https://t.me/buyerchan/321" in preview and "«да»" in preview
+    env.buyer("да")
+    post = env.bot.channel_posts()[0]
+    assert post == ("forward", CHANNEL, "@buyerchan", 321)
+    assert ("pin", CHANNEL, 10) in env.bot.calls                       # закреп работает и для репоста
+    assert fp_texts(env)[-1].startswith("https://t.me/c/2120185316/10 — реклама в канале.")
+    e = env.ad.get("RPT00001")
+    assert e["post"]["delete_at"] and e["post"]["top_until"]
+
+
+def test_repost_in_regular_ad_lot_and_change_of_mind(env):
+    env.pay("RPT00002", "Пост 24ч")
+    env.buyer("Сделайте, пожалуйста, репост https://t.me/buyerchan/5")
+    assert "Репост поста" in fp_texts(env)[-1]
+    env.buyer("Хотя нет, вот текст поста для публикации")             # передумал: обычный пост
+    assert "Репост" not in fp_texts(env)[-1] and "вот текст поста" in fp_texts(env)[-1]
+    env.buyer("да")
+    assert env.bot.channel_posts()[0][0] == "send_message"
+
+
+def test_repost_impossible(env):
+    env.bot.forward_fails = True
+    env.pay("RPT00003", "Репост 24ч")
+    env.buyer("https://t.me/protected_chan/9"); env.buyer("да")
+    assert env.bot.channel_posts() == []
+    assert "не получилось переслать" in env.admin[-1] and "задерживается" in fp_texts(env)[-1]
+    env.clock["t"] += 3600
+    env.run(env.ap._tick())                                            # не долбим Telegram повторами
+    assert env.bot.channel_posts() == []
+
+
+def test_private_channel_link(env):
+    env.pay("RPT00004", "Пост 24ч")
+    env.buyer("t.me/c/1234567/89")
+    assert "закрытом канале" in fp_texts(env)[-1]
+
+
+def test_story_goes_to_you(env, monkeypatch):
+    from config.settings import config_manager
+    monkeypatch.setattr(config_manager.settings.telegram, "admin_ids", [111])
+    env.pay("STR00001", "Реклама в истории")
+    assert "для рекламы в истории" in fp_texts(env)[-1]
+    env.buyer("Текст для истории"); env.buyer(image="https://sfunpay.com/s/chat/st.jpg"); env.buyer("готово")
+    assert "реклама в истории" in fp_texts(env)[-1].lower()
+    env.buyer("да")
+    assert env.bot.channel_posts() == []                               # в ленту не публикуем
+    assert "Реклама в истории" in env.admin[-1] and "Текст для истории" in env.admin[-1]
+    assert any(c[0] == "send_photo" and c[1] == 111 for c in env.bot.calls)   # картинка для истории — вам
+    assert "Историю опубликую" in fp_texts(env)[-1]
+    assert [e["order_id"] for e in env.ad.manual_waiting()] == ["STR00001"]
+    status, _ = asyncio.run(env.ad.attach_link("STR00001", "https://t.me/mychannel/s/3"))
+    assert status == "sent" and "реклама в истории" in fp_texts(env)[-1]
+
+
+def test_requested_time(env):
+    from datetime import datetime
+    env.clock["t"] = datetime(2026, 11, 29, 15, 0, tzinfo=env.ap.MSK).timestamp()
+    env.pay("TIM00001", "Пост 24ч")
+    env.buyer("Текст поста")
+    env.buyer("Опубликуйте завтра в 18:00")
+    assert "опубликую завтра в 18:00" in fp_texts(env)[-1]
+    env.buyer("готово")
+    assert "Публикация: завтра в 18:00" in fp_texts(env)[-1]
+    env.buyer("да")
+    assert env.bot.channel_posts() == [] and "по вашей просьбе" in fp_texts(env)[-1]
+    env.clock["t"] = datetime(2026, 11, 30, 18, 0, 5, tzinfo=env.ap.MSK).timestamp()
+    env.run(env.ap._tick())
+    assert env.bot.channel_posts()[0][2] == "Текст поста"
+
+
+def test_button_under_post(env):
+    env.pay("BTN00001", "Пост 24ч")
+    env.buyer("Лучший канал!\nКнопка: Подписаться — https://t.me/buyerchan")
+    env.buyer("готово")
+    assert "Кнопка под постом: «Подписаться» → https://t.me/buyerchan" in fp_texts(env)[-1]
+    env.buyer("да")
+    post = env.bot.channel_posts()[0]
+    assert post[2] == "Лучший канал!"
+    kb = post[3]["reply_markup"].inline_keyboard
+    assert kb[0][0].text == "Подписаться" and kb[0][0].url == "https://t.me/buyerchan"
+
+
+def test_button_with_album_warns(env):
+    env.pay("BTN00002", "Пост 24ч")
+    env.buyer(image="https://sfunpay.com/1.jpg"); env.buyer(image="https://sfunpay.com/2.jpg")
+    env.buyer("Подпись\nКнопка: Купить — https://shop.example"); env.buyer("готово"); env.buyer("да")
+    assert env.bot.channel_posts()[0][0] == "send_media_group"
+    assert "не даёт добавить кнопки" in env.admin[-1]

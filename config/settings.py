@@ -352,6 +352,9 @@ class AdPostSettings(BaseModel):
         "Спасибо за покупку! 🙌\n"
         "Пришлите сюда, в этот чат, текст рекламного поста. Если к посту нужно фото — отправьте и его "
         "(можно несколько).\n"
+        "• нужен репост вашего поста — просто пришлите ссылку на него;\n"
+        "• нужно другое время — напишите, например, «завтра в 18:00»;\n"
+        "• нужна кнопка под постом — строкой «Кнопка: текст — ссылка».\n"
         "Когда всё отправите, напишите «готово» — я покажу, как будет выглядеть пост."
     )
 
@@ -604,6 +607,16 @@ class ConfigManager:
                     settings.ad_post.channel_id = AdPostSettings().channel_id
                 settings.ad_post.enabled = True
                 migrations["fork_auto_v2"] = True
+                need_save = True
+
+            # Форк v4: инструкция покупателю с репостом/временем/кнопкой (если вы её не меняли)
+            if not migrations.get("fork_prompt_v4"):
+                old_prompt = ("Спасибо за покупку! 🙌\nПришлите сюда, в этот чат, текст рекламного поста. Если к посту "
+                              "нужно фото — отправьте и его (можно несколько).\nКогда всё отправите, напишите "
+                              "«готово» — я покажу, как будет выглядеть пост.")
+                if settings.ad_post.prompt.strip() == old_prompt:
+                    settings.ad_post.prompt = AdPostSettings().prompt
+                migrations["fork_prompt_v4"] = True
                 need_save = True
 
             # Форк v3: «всё в чате FunPay» — прежний текст после оплаты (с @theaugustine) → новый
