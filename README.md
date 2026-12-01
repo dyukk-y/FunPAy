@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🤖 Help Funpay by yasha
+# 🤖 Help Funpay by dyukk-y
 
 **Полнофункциональный Telegram-бот для автоматизации продаж на FunPay**
 
