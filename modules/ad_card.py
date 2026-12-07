@@ -35,6 +35,7 @@ DUR_PRESETS = [(12, "12 ч"), (24, "24 ч"), (48, "48 ч"), (72, "72 ч"), (24 *
                (ad_duration.FOREVER, "навсегда")]
 
 _pending: Dict[str, asyncio.Task] = {}
+_last: Dict[str, str] = {}          # что сейчас показано в карточке (не правим, если ничего не изменилось)
 
 
 def _t(ts: Optional[float]) -> str:
@@ -227,8 +228,10 @@ async def send(order_id: str) -> None:
         if str(uid) in msgs:
             continue
         try:
-            m = await bot.send_message(uid, render(e), reply_markup=keyboard(e), parse_mode="HTML",
+            kb = keyboard(e)
+            m = await bot.send_message(uid, render(e), reply_markup=kb, parse_mode="HTML",
                                        disable_web_page_preview=True)
+            _last[order_id] = render(e) + "|" + (kb.model_dump_json() if kb is not None else "")
             msgs[str(uid)] = m.message_id
         except Exception as ex:
             logger.warning(f"ad_card: не отправил карточку {uid}: {ex}")
@@ -247,6 +250,10 @@ async def refresh(order_id: str) -> None:
         await send(order_id)
         return
     text, kb = render(e), keyboard(e)
+    key = text + "|" + (kb.model_dump_json() if kb is not None else "")
+    if _last.get(order_id) == key:
+        return
+    _last[order_id] = key
     for uid, mid in msgs.items():
         try:
             await bot.edit_message_text(text=text, chat_id=int(uid), message_id=int(mid), reply_markup=kb,

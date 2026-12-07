@@ -212,49 +212,84 @@ def _quiet_label() -> str:
     return "выкл" if a < 0 or b < 0 else f"{a:02d}:00–{b:02d}:00"
 
 
+def _active_orders() -> list:
+    """Заказы рекламы в работе (ещё не подтверждены покупателем)."""
+    return sorted([e for e in ad._load().values() if e.get("status") in (ad.WAITING, ad.NEED_DURATION, ad.SENT)
+                   and not e.get("confirmed_ts") and (e.get("post") or {}).get("stage") != "cancelled"],
+                  key=lambda e: e.get("ts", 0))
+
+
 def menu_text() -> str:
     from modules import ad_autopost as ap
+    from modules import work_mode
     x, pc = config_manager.settings.ad_flow, config_manager.settings.ad_post
-    active = [e for e in ad._load().values() if e.get("status") in (ad.WAITING, ad.NEED_DURATION)]
     lines = ["📢 <b>Реклама</b>", ""]
     if pc.active():
         st = ap._channel_cache.get("msg") or "канал ещё не проверялся — нажмите «🔄 Проверить канал»"
-        lines += [
-            "🤖 <b>Автопубликация включена.</b> После оплаты бот сам попросит у покупателя текст и фото "
-            "в чате FunPay, покажет предпросмотр, опубликует пост в канал, пришлёт покупателю ссылку и срок, "
-            "а по окончании срока удалит пост.",
-            f"📣 {html.escape(st)}",
-            f"🔎 Проверка перед публикацией: <b>{'вы одобряете каждый пост' if pc.require_approval else 'нет — публикую сразу'}</b>",
-            f"🗑 Удалять по окончании срока: <b>{'да' if pc.delete_after_expiry else 'нет'}</b>",
-            f"🌙 Тихие часы (не публиковать): <b>{_quiet_label()}</b>",
-            f"✍️ Подпись под постом: <b>{html.escape(pc.footer) if pc.footer else 'нет'}</b>",
-        ]
+        lines += [f"🤖 <b>Автопубликация</b>: бот сам собирает пост в чате FunPay, публикует, присылает ссылку "
+                  f"и удаляет пост по сроку. ({work_mode.label()} режим · /manual — переключить)",
+                  f"📣 {html.escape(st)}",
+                  f"🔎 Проверка перед публикацией: <b>{'вкл' if pc.require_approval else 'выкл'}</b> · "
+                  f"🗑 удаление по сроку: <b>{'вкл' if pc.delete_after_expiry else 'выкл'}</b>",
+                  f"🌙 Тихие часы: <b>{_quiet_label()}</b> · ✍️ подпись: <b>{html.escape(pc.footer) if pc.footer else 'нет'}</b>"]
     else:
-        lines.append(f"{'🟢' if x.enabled else '🔴'} Ручной режим: после оплаты бот ждёт от вас ссылку на пост "
-                     "и сам пишет покупателю.")
-    lines += ["", "<b>Сообщение покупателю после публикации:</b>", f"<code>{html.escape(x.template)}</code>",
-              f"Срок, если не найден в лоте: <b>{ad_duration.human(x.default_hours) if x.default_hours else 'спросить у вас'}</b>",
-              "", f"📋 Активных заказов: <b>{len(active)}</b>"]
-    for e in sorted(active, key=lambda e: e.get("ts", 0))[:10]:
-        line = (ap.stage_line(e) if e.get("post") else "ждёт вашу ссылку")
-        lines.append(f"• {html.escape(e.get('buyer') or '?')} #{e['order_id']} — {html.escape(line[:70])}")
+        lines.append("✋ <b>Ручной режим</b>: после оплаты бот присылает вам карточку, пост публикуете вы и "
+                     "присылаете мне ссылку — я отправлю её покупателю со сроком. (/auto — переключить)")
+    active = _active_orders()
+    lines += ["", f"📋 <b>Заказы в работе: {len(active)}</b>" + (" — нажмите, чтобы открыть карточку" if active else "")]
     return "\n".join(lines)
 
 
 def menu_kb() -> types.InlineKeyboardMarkup:
-    x, pc = config_manager.settings.ad_flow, config_manager.settings.ad_post
-    rows = [[(f"🔗 {e.get('buyer') or '?'} · #{e['order_id']}", f"ad:link:{e['order_id']}")] for e in ad.manual_waiting()[:6]]
-    rows.append([(f"{'🟢' if pc.active() else '🔴'} Автопубликация в канал", "ad:m:auto"),
-                 ("🔄 Проверить канал", "ap:check")])
+    from modules import ad_autopost as ap
+    pc = config_manager.settings.ad_post
+    rows = []
+    for e in _active_orders()[:8]:
+        line = ap.stage_line(e) if e.get("post") else ("✅ ссылка отправлена" if e.get("status") == ad.SENT
+                                                       else "⏳ ждёт вашу ссылку")
+        rows.append([(f"{e.get('buyer') or '?'} #{e['order_id']} · {line[:28]}", f"ad:card:{e['order_id']}")])
+    rows.append([(f"{'🟢' if pc.active() else '🔴'} Автопубликация", "ad:m:auto"), ("🔄 Проверить канал", "ap:check")])
     if pc.active():
         rows.append([(f"🔎 Проверка: {'вкл' if pc.require_approval else 'выкл'}", "ad:m:appr"),
                      (f"🗑 Удаление: {'вкл' if pc.delete_after_expiry else 'выкл'}", "ad:m:del")])
         rows.append([(f"🌙 Тихие часы: {_quiet_label()}", "ad:m:quiet"), ("✍️ Подпись", "ad:m:footer")])
-        rows.append([("💬 Текст-инструкция покупателю", "ad:m:prompt")])
-    rows.append([("✏️ Сообщение со ссылкой", "ad:m:tpl"),
-                 (f"⏱ Срок по умолч.: {ad_duration.human(x.default_hours) if x.default_hours else 'спросить'}", "ad:m:def")])
+    rows.append([("💬 Тексты для покупателя", "ad:texts")])
     rows.append([("⬅️ В главное меню", "menu:main")])
     return _kb(rows)
+
+
+@router.callback_query(F.data.startswith("ad:card:"))
+async def ad_open_card(c: types.CallbackQuery) -> None:
+    """Открыть живую карточку заказа (новым сообщением — дальше обновляется вместе со старыми)."""
+    if await _deny(c):
+        return
+    from modules import ad_card
+    oid = c.data.split(":")[2]
+    e = ad.get(oid)
+    if not e:
+        await c.answer("Заказ не найден", show_alert=True); return
+    m = await c.message.answer(ad_card.render(e), reply_markup=ad_card.keyboard(e), disable_web_page_preview=True)
+    msgs = dict(e.get("card_msgs") or {})
+    msgs[str(c.from_user.id)] = m.message_id        # обновлять будем эту, свежую
+    ad.update(oid, card_msgs=msgs, _no_card=True)
+    await c.answer()
+
+
+@router.callback_query(F.data == "ad:texts")
+async def ad_texts(c: types.CallbackQuery, state: FSMContext) -> None:
+    if await _deny(c):
+        return
+    x, pc = config_manager.settings.ad_flow, config_manager.settings.ad_post
+    text = ("💬 <b>Тексты для покупателя</b>\n\n"
+            "<b>1. После оплаты</b> (автопубликация):\n" f"<code>{html.escape(pc.prompt)}</code>\n\n"
+            "<b>2. Ссылка на пост</b>:\n" f"<code>{html.escape(x.template)}</code>\n\n"
+            f"<b>3. Срок, если его нет в лоте</b>: {ad_duration.human(x.default_hours) if x.default_hours else 'спросить у вас кнопками'}\n\n"
+            "<i>Благодарность и просьба об отзыве: /menu → ⚙️ Все настройки → 🤖 Автоматизация → 👍 Ответ на подтверждение.</i>")
+    await c.message.edit_text(text, reply_markup=_kb([
+        [("✏️ 1. После оплаты", "ad:m:prompt"), ("✏️ 2. Ссылка", "ad:m:tpl")],
+        [(f"⏱ 3. Срок по умолчанию: {ad_duration.human(x.default_hours) if x.default_hours else 'спросить'}", "ad:m:def")],
+        [("⬅️ Назад", "ad:menu")]]))
+    await c.answer()
 
 
 @router.message(Command("ads"))
@@ -301,6 +336,9 @@ async def ad_menu_action(c: types.CallbackQuery, state: FSMContext) -> None:
     elif act == "def":
         steps = [0, 12, 24, 48, 72, 24 * 7]
         x.default_hours = steps[(steps.index(x.default_hours) + 1) % len(steps)] if x.default_hours in steps else 0
+        config_manager.save()
+        await ad_texts(c, state)
+        return
     elif act in ("tpl", "footer", "prompt"):
         await state.set_state(AdStates.template)
         await state.update_data(what=act)

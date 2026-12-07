@@ -64,6 +64,13 @@ async def handle_new_chat(chat) -> None:
     chat_id = getattr(chat, "id", None)
     if not chat_id:
         return
+    # Покупатель уже оплатил рекламу — инструкция бота и так начинается со «Спасибо за покупку»
+    try:
+        from modules.ad_orders import chats_waiting_post
+        if str(chat_id) in chats_waiting_post():
+            return
+    except Exception:
+        pass
 
     greeted = _load_greeted()
     last_ts = greeted.get(str(chat_id), 0)

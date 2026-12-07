@@ -722,3 +722,13 @@ def test_faq_answers_and_unknown_question_goes_to_you(env):
     assert notification_policy(NS(chat_id=777, text="готово")) == (False, None)   # служебное — не пересылаем
     env.buyer("Реклама кофейни ☕"); env.buyer("когда опубликуете?")
     assert fp_texts(env)[-1].startswith("Уже получил: текст")          # «статус» — точнее общего ответа
+
+
+def test_manual_mode_post_text_is_labeled(env):
+    import modules.work_mode as wm
+    from modules.ad_autopost import notification_policy
+    wm.apply(wm.MANUAL)
+    env.run(env.orx.handle_order_paid(NS(id="LBL00001", chat_id=777, buyer_username="Vasya", price=500,
+                                         description="Реклама, пост 24 часа")))
+    forward, label = notification_policy(NS(chat_id=777, text="Вот мой пост: реклама кофейни"))
+    assert forward and label == "📝 Заказ рекламы #LBL00001 — пост публикуете вы"

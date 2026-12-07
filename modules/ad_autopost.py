@@ -322,9 +322,15 @@ def notification_policy(message) -> Tuple[bool, Optional[str]]:
     if not chat_id:
         return True, None
     with ad._lock:
-        items = [x for x in ad._load().values() if str(x.get("chat_id")) == str(chat_id)
-                 and (x.get("post") or {}).get("stage") in SILENT_STAGES]
+        allx = [x for x in ad._load().values() if str(x.get("chat_id")) == str(chat_id)]
+    items = [x for x in allx if (x.get("post") or {}).get("stage") in SILENT_STAGES]
     if not items:
+        # пост по заказу публикуете вы — пересылаем всё, с пометкой, к какому заказу относится
+        mine = [x for x in allx if x.get("status") == ad.WAITING
+                and (not x.get("post") or x["post"].get("stage") == MANUAL)]
+        if mine:
+            e = sorted(mine, key=lambda x: x.get("ts", 0))[0]
+            return True, f"📝 Заказ рекламы #{e['order_id']} — пост публикуете вы"
         return True, None
     e = sorted(items, key=lambda x: x.get("ts", 0))[0]
     text = getattr(message, "text", "") or ""
