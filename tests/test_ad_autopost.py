@@ -264,7 +264,7 @@ def test_reset_empty_done_dupes_and_edit_after_preview(env):
     env.buyer("Финальный текст"); env.buyer("готово")
     assert "Финальный текст" in fp_texts(env)[-1] and "Черновик" not in fp_texts(env)[-1]
     env.buyer("Добавьте: скидка 10%")                          # дописал после предпросмотра
-    assert "Обновил пост" in fp_texts(env)[-1]
+    assert fp_texts(env)[-1].startswith("Добавил к посту")
     env.buyer("всё верно")
     assert env.bot.channel_posts()[0][2] == "Финальный текст\nДобавьте: скидка 10%"
 
@@ -732,3 +732,45 @@ def test_manual_mode_post_text_is_labeled(env):
                                          description="Реклама, пост 24 часа")))
     forward, label = notification_policy(NS(chat_id=777, text="Вот мой пост: реклама кофейни"))
     assert forward and label == "📝 Заказ рекламы #LBL00001 — пост публикуете вы"
+
+
+def test_natural_yes_and_revisions(env):
+    env.pay("NAT00001", "Пост 24ч")
+    old = "Канал про путешествия. Лучшие туры по Азии со скидкой. Подписывайтесь на канал @travel"
+    env.buyer(old); env.buyer("готово")
+    # прислал исправленную версию целиком — заменяем, а не склеиваем два текста
+    new = "Канал про путешествия! Лучшие туры по Азии и Европе со скидкой 20%. Подписывайтесь @travel"
+    env.buyer(new)
+    assert fp_texts(env)[-1].startswith("Заменил текст поста") and old not in fp_texts(env)[-1]
+    # «да, но поменяйте ссылку» — просьба изменить, а не текст поста
+    env.buyer("да, но поменяйте ссылку")
+    assert "Пришлите исправленный текст поста целиком" in fp_texts(env)[-1]
+    env.buyer("Канал про путешествия! Туры по Азии и Европе. Подписывайтесь @travel_new")
+    assert fp_texts(env)[-1].startswith("Заменил текст поста") and "@travel_new" in fp_texts(env)[-1]
+    env.buyer("Да, всё верно, публикуйте!")
+    assert env.bot.channel_posts()[0][2] == "Канал про путешествия! Туры по Азии и Европе. Подписывайтесь @travel_new"
+
+
+def test_thumbs_up_publishes(env):
+    env.pay("NAT00002", "Пост 24ч")
+    env.buyer("Реклама нашего магазина цветов"); env.buyer("готово")
+    env.buyer("👍")
+    assert len(env.bot.channel_posts()) == 1
+
+
+def test_revision_before_done_replaces(env):
+    env.pay("NAT00003", "Пост 24ч")
+    env.buyer("Магазин цветов: розы и тюльпаны с доставкой по городу")
+    env.buyer("Магазин цветов: розы, тюльпаны и пионы с доставкой по городу 24/7")   # передумал до «готово»
+    env.buyer("готово")
+    preview = fp_texts(env)[-1]
+    assert "пионы" in preview and "розы и тюльпаны с доставкой по городу\n" not in preview
+
+
+def test_thumbs_up_before_post_is_ignored(env):
+    env.pay("NAT00004", "Пост 24ч")
+    n = len(fp_texts(env))
+    env.buyer("👍"); env.buyer("ок")
+    assert len(fp_texts(env)) == n                          # не пост — ждём текст молча
+    env.buyer("Реклама студии йоги"); env.buyer("👍")       # теперь «👍» = «готово»
+    assert "Проверьте, пожалуйста, пост" in fp_texts(env)[-1] and "Реклама студии йоги" in fp_texts(env)[-1]

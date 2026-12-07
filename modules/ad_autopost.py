@@ -603,6 +603,46 @@ def _is_repost_lot(e: dict) -> bool:
     return bool(re.search(r"репост|repost|пересыл", e.get("lot") or "", re.I))
 
 
+_YES_START = re.compile(r"^\s*(да|ага|угу|ок|окей|ok|okay|верно|все верно|всё верно|публикуй|публикуйте|опубликуйте|"
+                        r"выкладывайте|размещайте|отлично|супер|идеально|хорошо|давай|давайте|подтверждаю|все ок|всё ок|"
+                        r"годится|подходит|норм|нормально|класс)\b", re.I)
+_EMOJI_YES = {"👍", "👌", "✅", "🔥", "💯", "🤝", "+", "++", "+1", "👍🏻", "👍🏼", "👍🏽", "👍🏾", "👍🏿"}
+_CHANGE = re.compile(r"^\s*(нет\b|не так|не то|неправильно|исправ|поменя|измени|замени|переделай|переделайте|"
+                     r"уберите|убери|удалите|удали|ошибк)", re.I)
+_CHANGE_ANY = re.compile(r"\b(поменяй|поменяйте|измените|измени|исправьте|исправь|замените|замени|уберите|убери|"
+                         r"переделайте|переделай|опечатк|ошибк)", re.I)
+
+
+def soft_yes(text: str) -> bool:
+    """«Да, всё верно, публикуйте!», «👍», «ок, спасибо» — согласие с предпросмотром."""
+    t = (text or "").strip()
+    if t in _EMOJI_YES or (t and len(t) <= 4 and not re.search(r"\w", t) and any(ch in t for ch in "👍👌✅🔥")):
+        return True
+    if not t or len(t) > 60 or "\n" in t or re.search(r"\bне\b|\bнет\b|но\s|только|исправ|поменя|измени|замени", t, re.I):
+        return False
+    return bool(_YES_START.search(t)) and len(re.findall(r"\w+", t)) <= 7
+
+
+def change_request(text: str) -> bool:
+    """«Нет, поменяйте ссылку», «исправьте опечатку» — просьба изменить, а не текст поста."""
+    t = (text or "").strip()
+    if not t or "\n" in t:
+        return False
+    return (len(t) <= 200 and bool(_CHANGE.search(t))) or (len(t) <= 120 and bool(_CHANGE_ANY.search(t)))
+
+
+def _words(t: str) -> set:
+    return {w for w in re.findall(r"[a-zа-яё0-9]{3,}", (t or "").lower())}
+
+
+def is_revision(new: str, old: str) -> bool:
+    """Новый текст — исправленная версия старого (а не дополнение к нему)."""
+    a, b = _words(new), _words(old)
+    if not a or not b:
+        return False
+    return len(a & b) / len(a | b) >= 0.45 or (len(new) >= 0.7 * len(old) and len(a & b) / len(a) >= 0.5)
+
+
 def _is_question(text: str) -> bool:
     """Короткий вопрос («а когда выйдет пост?») — не часть рекламного текста."""
     t = (text or "").strip()
@@ -922,6 +962,20 @@ async def _handle_buyer(e: dict, message) -> None:
         text = text.rsplit("\n", 1)[0].strip()
         tail_done = True
 
+    if text and not image and stage == CONFIRM:
+        if soft_yes(text) and not _is(_RESET, text):
+            p.update(stage=APPROVAL if cfg().require_approval else READY, stage_ts=time.time(),
+                     approved_ts=time.time())
+            _save_post(oid, p)
+            _spawn(request_publish(oid))
+            return
+        if change_request(text) and not _is(_RESET, text):
+            p["replace_next"] = True
+            _save_post(oid, p)
+            await ad._send_to_buyer(e, "Хорошо 🙂 Пришлите исправленный текст поста целиком — я заменю им текущий. "
+                                       "Или напишите «заново», чтобы собрать пост с нуля.")
+            return
+
     # Команды (короткие сообщения)
     if text and not image:
         if _is(_RESET, text):
@@ -930,10 +984,10 @@ async def _handle_buyer(e: dict, message) -> None:
             await ad._send_to_buyer(e, "Хорошо, начнём заново 🙂 Пришлите текст поста (и фото, если нужно), "
                                        "затем напишите «готово».")
             return
-        if stage == COLLECT and _is(_YES, text) and has_content:
-            text = "готово"   # прислал текст и сразу «да» — значит, всё
-        if stage == COLLECT and _is_ack(text) and not _is(_DONE, text):
-            _save_post(oid, p)   # «Хорошо, сейчас пришлю» — ждём сам пост
+        if stage == COLLECT and (_is(_YES, text) or soft_yes(text)) and has_content:
+            text = "готово"   # прислал текст и сразу «да» / «👍» — значит, всё
+        if stage == COLLECT and (_is_ack(text) or soft_yes(text)) and not _is(_DONE, text):
+            _save_post(oid, p)   # «Хорошо, сейчас пришлю», «👍», «ок» — ждём сам пост
             return
         if stage == COLLECT and _is(_DONE, text):
             _save_post(oid, p)
@@ -968,8 +1022,15 @@ async def _handle_buyer(e: dict, message) -> None:
             return
         p["images"].append(image)
         added = True
+    how = ""
     if text:
-        p["texts"].append(text)
+        prev = post_text(p)
+        if prev and (p.pop("replace_next", False) or is_revision(text, prev)):
+            p["texts"] = [text]          # исправленная версия — заменяем, а не склеиваем два текста
+            how = "replaced"
+        else:
+            p["texts"].append(text)
+            how = "added" if prev else ""
         added = True
     if added and p.get("kind") == "repost":
         p["kind"] = "post"          # прислали текст/фото — значит, обычный пост, а не репост
@@ -983,6 +1044,9 @@ async def _handle_buyer(e: dict, message) -> None:
             # покупатель прислал новый текст вместо найденного в истории — заменяем, а не дописываем
             p["texts"] = [text] if text else []
             p["images"] = [image] if image else []
+            how = "replaced"
+        p["update_note"] = {"replaced": "Заменил текст поста 👇", "added": "Добавил к посту 👇"}.get(
+            how, "Добавил фото 👇" if image else "Обновил пост 👇")
         _save_post(oid, p)
         await _show_preview(e, p, updated=True)
         return
@@ -1009,7 +1073,7 @@ def _limits_problem(p: dict) -> Optional[str]:
 def _preview_text(e: dict, p: dict, updated: bool = False, prefilled: bool = False) -> str:
     text, buttons = split_buttons(post_text(p))
     d = _duration(e)
-    head = "Обновил пост 👇" if updated else "Проверьте, пожалуйста, пост 👇"
+    head = (p.pop("update_note", None) or "Обновил пост 👇") if updated else "Проверьте, пожалуйста, пост 👇"
     lines = [head, ""]
     if p.get("kind") == "repost":
         lines.append(f"🔁 Репост поста: {p['repost']['link']}")
