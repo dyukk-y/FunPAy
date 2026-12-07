@@ -82,7 +82,7 @@ def get(order_id: str) -> Optional[dict]:
         return _load().get(str(order_id))
 
 
-def update(order_id: str, **fields) -> Optional[dict]:
+def update(order_id: str, _no_card: bool = False, **fields) -> Optional[dict]:
     with _lock:
         d = _load()
         e = d.get(str(order_id))
@@ -90,26 +90,22 @@ def update(order_id: str, **fields) -> Optional[dict]:
             return None
         e.update(fields)
         _save(d)
-        return e
+    if not _no_card:
+        try:
+            from modules import ad_card
+            ad_card.schedule(str(order_id))   # живая карточка заказа обновится сама
+        except Exception:
+            pass
+    return e
 
 
 CONFIRMED = "confirmed"
 
 
 def mark_confirmed(order_id: str) -> None:
-    """Покупатель подтвердил заказ: ссылку больше не ждём, но пост по сроку ещё удалим/открепим."""
-    with _lock:
-        d = _load()
-        e = d.get(str(order_id))
-        if e is None:
-            return
-        p = e.get("post") or {}
-        if (p.get("delete_at") and not p.get("deleted")) or p.get("unpin_at"):
-            e["status"] = CONFIRMED
-            e["confirmed_ts"] = time.time()
-        else:
-            d.pop(str(order_id), None)
-        _save(d)
+    """Покупатель подтвердил заказ: ссылку больше не ждём (пост по сроку ещё удалим/открепим).
+    Запись остаётся (карточка покажет «🎉 подтвердил»), старые чистятся сами через 14 дней."""
+    update(order_id, status=CONFIRMED, confirmed_ts=time.time())
 
 
 def forget_order(order_id: str) -> None:
@@ -154,13 +150,16 @@ def _duration_of(e: dict) -> Optional[ad_duration.Duration]:
     return ad_duration.Duration(int(e["hours"]), e.get("where") or "в канале", e.get("dur_source", ""), e.get("unit", ""))
 
 
-def compose(e: dict, link: str) -> Optional[str]:
+def compose(e: dict, link: str) -> str:
+    """Сообщение покупателю со ссылкой. Срок не известен — «после окончания размещения» (покупатель не ждёт)."""
     d = _duration_of(e)
-    if d is None:
-        return None
     text = cfg().template or "{link} — реклама {where}.\nПодтвердить лот можете {until}."
-    for k, v in (("{link}", link), ("{where}", d.where), ("{until}", ad_duration.until_phrase(d)),
-                 ("{duration}", ad_duration.human(d.hours, d.unit))):
+    if d is None:
+        where = e.get("where") or "в канале"
+        until, duration = "сейчас или после окончания размещения", "срок размещения"
+    else:
+        where, until, duration = d.where, ad_duration.until_phrase(d), ad_duration.human(d.hours, d.unit)
+    for k, v in (("{link}", link), ("{where}", where), ("{until}", until), ("{duration}", duration)):
         text = text.replace(k, v)
     return text
 
@@ -286,8 +285,8 @@ async def on_paid(order) -> None:
                 e = get(order_id) or e
         except Exception as ex:
             logger.warning(f"ad_orders: автопубликация не запустилась: {ex}")
-        from modules.notifications import _send_to_all
-        await _send_to_all(card_text(e), card_kb(e))
+        from modules import ad_card
+        await ad_card.send(order_id)            # живая карточка заказа (дальше обновляется сама)
     except Exception as ex:
         logger.exception(f"ad_orders.on_paid: {ex}")
 
@@ -305,9 +304,6 @@ async def attach_link(order_id: str, link: str) -> Tuple[str, str]:
         return "error", "заказ не найден (уже подтверждён или удалён)"
     link = extract_link(link) or link.strip()
     text = compose(e, link)
-    if text is None:
-        update(order_id, link=link, status=NEED_DURATION)
-        return "need_duration", ""
     ok = await _send_to_buyer(e, text)
     if not ok:
         update(order_id, link=link)

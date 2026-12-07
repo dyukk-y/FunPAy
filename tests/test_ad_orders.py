@@ -92,7 +92,9 @@ def test_full_ad_flow(flow):
                description="Telegram, Реклама, Пост в канале на 24 часа")
     asyncio.run(ad.on_paid(order))
     asyncio.run(ad.on_paid(order))                         # дубль события — второй карточки нет
-    assert len(cards) == 1 and "Куплена реклама" in cards[0] and "24 часа" in cards[0]
+    from modules.ad_card import render
+    card = render(ad.get("ABCD1234"))
+    assert "Реклама · заказ #ABCD1234" in card and "24 часа" in card and "Пост публикуете вы" in card
     assert [e["order_id"] for e in ad.waiting_orders()] == ["ABCD1234"]
 
     status, text = asyncio.run(ad.attach_link("ABCD1234", "Вот: t.me/mychannel/55"))
@@ -108,7 +110,7 @@ def test_full_ad_flow(flow):
         "Был рад посотрудничать, будем ждать вас вновь! ❤️",
         "Если не тяжело, напишите отзыв пожалуйста о рекламе, нам важно ваше мнение 😉",
     ]
-    assert ad.get("ABCD1234") is None
+    assert ad.get("ABCD1234")["status"] == "confirmed" and ad.waiting_orders() == []
 
 
 def test_duration_from_order_description(flow):
@@ -123,10 +125,12 @@ def test_unknown_duration_asks_then_sends(flow, monkeypatch):
     monkeypatch.setattr(FakeAccount, "get_order", lambda self, oid: NS(full_description="", lot_params_text="",
                                                                        short_description="", buyer_username=""))
     asyncio.run(ad.on_paid(NS(id="ZZZZ2222", chat_id=777, buyer_username="Bob", description="Пост в канале")))
-    assert "не нашёл" in cards[-1]
-    assert asyncio.run(ad.attach_link("ZZZZ2222", "https://t.me/c/1")) == ("need_duration", "")
-    assert acc.sent == []
-    status, text = asyncio.run(ad.set_duration("ZZZZ2222", 12))
+    from modules.ad_card import keyboard, render
+    assert "Срок не указан" in render(ad.get("ZZZZ2222"))
+    kb = keyboard(ad.get("ZZZZ2222"))
+    assert any(b.callback_data == "ad:h:ZZZZ2222:24" for row in kb.inline_keyboard for b in row)
+    asyncio.run(ad.set_duration("ZZZZ2222", 12))                # вы выбрали срок до публикации
+    status, text = asyncio.run(ad.attach_link("ZZZZ2222", "https://t.me/c/1"))
     assert status == "sent" and "по истечении 12 часов" in acc.sent[-1][1]
 
 

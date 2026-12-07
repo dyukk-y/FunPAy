@@ -68,6 +68,7 @@ def test_full_pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(funpay_client.accounts_manager, "all", lambda: [cl])
     bot = FakeBot()
     monkeypatch.setattr(notif, "_bot_ref", bot)
+    import modules.ad_card as card_mod
 
     ids = iter(range(5000, 6000))
 
@@ -78,7 +79,8 @@ def test_full_pipeline(tmp_path, monkeypatch):
     async def settle():
         for _ in range(30):
             await asyncio.sleep(0.01)
-            pend = [t for t in list(ap._tasks) + list(sb._tasks) + list(orx._bg_tasks) + list(ad._tasks) if not t.done()]
+            pend = [t for t in list(ap._tasks) + list(sb._tasks) + list(orx._bg_tasks) + list(ad._tasks)
+                    + list(card_mod._pending.values()) if not t.done()]
             if pend:
                 await asyncio.gather(*pend, return_exceptions=True)
 
@@ -120,10 +122,10 @@ def test_full_pipeline(tmp_path, monkeypatch):
         assert to_buyer[-1].startswith("Если не тяжело, напишите отзыв")
         # 4) вам: одна карточка о покупке (без «Новый заказ»/«Заказ оплачен»/«Куплено»), «Опубликовано»
         admin = [c[2] for c in bot.calls if c[0] == "send_message" and c[1] == 111]
-        assert sum("Куплена реклама" in t for t in admin) == 1
-        assert not any("Новый заказ" in t or "Заказ оплачен" in t or "Куплено:" in t for t in admin)
-        assert sum("Опубликовано" in t for t in admin) == 1
-        assert not any("оплатил заказ" in t or "подтвердил успешное" in t for t in admin)  # системные не пересылаются
+        # вам — ОДНО сообщение на заказ: живая карточка (дальше она только правится)
+        assert len(admin) == 1 and "Реклама · заказ #INT00001" in admin[0], admin
+        card = [c[2] for c in bot.calls if c[0] == "edit" and c[1] == 111][-1]
+        assert "✅ Опубликован" in card and "🎉 Покупатель подтвердил заказ" in card
         # 5) пост удалится по сроку, хотя заказ уже подтверждён
         e = ad.get("INT00001")
         assert e and e["post"]["delete_at"] > time.time()

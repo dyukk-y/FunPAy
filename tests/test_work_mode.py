@@ -31,7 +31,7 @@ def test_manual_mode_new_order_waits_for_your_link(env):
                                          description="Реклама, пост 24 часа")))
     assert "Пришлите сюда, в этот чат, текст рекламного поста" in fp_texts(env)[-1]   # обычный ответ после оплаты
     assert not env.ad.get("MAN00001").get("post")                                     # автопубликация не начата
-    assert "просто пришлите мне ссылку" in env.admin[-1]                             # карточка: пост публикуете вы
+    assert "Пост публикуете вы" in env.bot.card()                                    # карточка: пост публикуете вы
     env.buyer("Мой пост")                                                             # бот сам ничего не собирает
     assert env.bot.channel_posts() == []
     status, text = asyncio.run(env.ad.attach_link("MAN00001", "https://t.me/mychan/5"))

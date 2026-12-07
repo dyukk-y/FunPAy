@@ -235,6 +235,19 @@ async def notify_message(message) -> None:
             )
             return
 
+        # Заказ рекламы ведёт бот: его переписку с покупателем не пересылаем (всё видно в карточке),
+        # вопросы покупателя — с пометкой
+        ad_label = None
+        if not is_own and not by_bot and author_id != 0:
+            try:
+                from modules.ad_autopost import notification_policy
+                forward, ad_label = notification_policy(message)
+                if not forward:
+                    logger.info(f"📨 переписка по заказу рекламы — видно в карточке, не пересылаю: {msg_text[:40]!r}")
+                    return
+            except Exception as e:
+                logger.debug(f"notification_policy: {e}")
+
         chat_id   = getattr(message, "chat_id", None) or getattr(message, "node_id", None)
         chat_name = getattr(message, "chat_name", None) or getattr(message, "node_name", None) or "Чат"
         body      = (getattr(message, "text", "") or "")[:1000]
@@ -286,6 +299,8 @@ async def notify_message(message) -> None:
             header = f"{tag}{role_emoji} <b>{role_name}:</b> {safe_body[:120]}"
         else:
             header = f"{tag}{role_emoji} <b>{role_name}:</b> {safe_body or '(без текста)'}"
+        if ad_label:
+            header = f"<b>{_html.escape(ad_label)}</b>\n{header}"
 
         # Имена картинок ссылками (как Example.png на референсе)
         if images:

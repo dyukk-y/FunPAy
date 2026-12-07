@@ -24,7 +24,7 @@ class FakeBot:
     def __init__(self, admin=True):
         self.calls = []
         self.admin = admin
-        self._mid = itertools.count(10)
+        self._mids = {}                 # как в Telegram: свои номера сообщений в каждом чате
 
     async def get_chat(self, chat_id):
         return NS(id=chat_id, username=None, title="Мой канал")
@@ -37,20 +37,31 @@ class FakeBot:
             return NS(status="member")
         return NS(status="administrator", can_post_messages=True, can_edit_messages=True, can_delete_messages=True)
 
-    def _msg(self):
-        return NS(message_id=next(self._mid))
+    def _msg(self, chat_id=CHANNEL):
+        return NS(message_id=next(self._mids.setdefault(chat_id, itertools.count(10))))
 
     async def send_message(self, chat_id, text, **kw):
         self.calls.append(("send_message", chat_id, text, kw))
-        return self._msg()
+        return self._msg(chat_id)
 
     async def send_photo(self, chat_id, photo, caption=None, **kw):
         self.calls.append(("send_photo", chat_id, caption, kw))
-        return self._msg()
+        return self._msg(chat_id)
 
     async def send_media_group(self, chat_id, media, **kw):
         self.calls.append(("send_media_group", chat_id, [(m.caption) for m in media], kw))
-        return [self._msg() for _ in media]
+        return [self._msg(chat_id) for _ in media]
+
+    async def edit_message_text(self, text=None, chat_id=None, message_id=None, **kw):
+        self.calls.append(("edit", chat_id, text, kw))
+        return True
+
+    def card(self):
+        """Последний текст живой карточки заказа (отправка или правка в чат админа)."""
+        for c in reversed(self.calls):
+            if c[0] in ("send_message", "edit") and c[1] == 111 and "Реклама · заказ" in (c[2] or ""):
+                return c[2]
+        return ""
 
     async def pin_chat_message(self, chat_id, message_id, **kw):
         self.calls.append(("pin", chat_id, message_id))
@@ -62,7 +73,7 @@ class FakeBot:
         if getattr(self, "forward_fails", False):
             raise RuntimeError("Bad Request: message can't be forwarded")
         self.calls.append(("forward", chat_id, from_chat_id, message_id))
-        return self._msg()
+        return self._msg(chat_id)
 
     async def delete_messages(self, chat_id, ids):
         self.calls.append(("delete", chat_id, list(ids)))
@@ -120,6 +131,7 @@ def env(tmp_path, monkeypatch):
     s.order_confirm_reply, s.ask_review = OrderConfirmReplySettings(), AskReviewSettings()
     ap._channel_cache.update(ts=0, ok=False, msg="")
     ap._tasks.clear()
+    monkeypatch.setattr(s.telegram, "admin_ids", [111])
 
     acc = FakeAccount()
     cl = funpay_client.FunPayClient()
@@ -139,10 +151,19 @@ def env(tmp_path, monkeypatch):
     clock = {"t": _time.time()}
     monkeypatch.setattr(ap.time, "time", lambda: clock["t"])
 
+    import modules.ad_card as card_mod
+    monkeypatch.setattr(card_mod, "schedule", lambda oid, delay=0: card_mod._pending.setdefault(
+        oid, asyncio.get_running_loop().create_task(_refresh_now(oid))))
+
+    async def _refresh_now(oid):
+        card_mod._pending.pop(oid, None)
+        await card_mod.refresh(oid)
+
     async def settle():
         for _ in range(20):
             await asyncio.sleep(0)
-            pend = [t for t in list(ap._tasks) + list(orx._bg_tasks) if not t.done()]
+            pend = [t for t in list(ap._tasks) + list(orx._bg_tasks) + list(card_mod._pending.values())
+                    if not t.done()]
             if pend:
                 await asyncio.gather(*pend, return_exceptions=True)
 
@@ -174,7 +195,7 @@ def fp_texts(env):
 def test_happy_path_with_pin_and_top(env):
     env.pay("ORD00001", "Реклама 1/24 с закрепом")
     assert "Пришлите сюда, в этот чат, текст рекламного поста" in fp_texts(env)[-1]
-    assert "Куплена реклама" in env.admin[-1] and "Бот сам соберёт пост" in env.admin[-1]
+    assert "Реклама · заказ #ORD00001" in env.bot.card() and "Жду пост от покупателя" in env.bot.card()
 
     env.buyer("Лучший канал про котиков! Подписывайтесь 👉 @cats")
     assert "Принял" in fp_texts(env)[-1]
@@ -182,7 +203,7 @@ def test_happy_path_with_pin_and_top(env):
     env.buyer("Готово!")
     preview = fp_texts(env)[-1]
     assert "Лучший канал про котиков" in preview and "Фото: 1" in preview and "«да»" in preview
-    assert "топ 1 ч" in preview and "с закрепом" in preview
+    assert "первые 1 ч — в топе" in preview and "с закрепом" in preview
     assert env.bot.channel_posts() == []                       # до «да» ничего не публикуем
 
     env.buyer("да")
@@ -193,7 +214,7 @@ def test_happy_path_with_pin_and_top(env):
     assert ("pin", CHANNEL, 10) in env.bot.calls
     assert fp_texts(env)[-1] == ("https://t.me/c/2120185316/10 — реклама в канале.\n"
                                  "Подтвердить лот можете сейчас или по истечении 24 часов.")
-    assert "Опубликовано" in env.admin[-1]
+    assert "✅ Опубликован" in env.bot.card() and "Покупателю отправлены ссылка и срок" in env.bot.card()
     e = env.ad.get("ORD00001")
     assert e["post"]["stage"] == "published" and e["post"]["top_until"] > env.clock["t"]
     assert abs(e["post"]["delete_at"] - env.clock["t"] - 24 * 3600) < 5
@@ -282,7 +303,8 @@ def test_delete_and_unpin_after_expiry_even_if_confirmed(env):
     assert ("unpin", CHANNEL, 10) in env.bot.calls
     env.clock["t"] += 12 * 3600
     env.run(env.ap._tick())
-    assert ("delete", CHANNEL, [10]) in env.bot.calls and "удалён" in env.admin[-1]
+    assert ("delete", CHANNEL, [10]) in env.bot.calls and "Пост удалён из канала" in env.bot.card()
+    assert "🎉 Покупатель подтвердил заказ" in env.bot.card()
 
 
 def test_approval_mode(env):
@@ -380,7 +402,7 @@ def test_sent_above_phrase(env):
 def test_question_not_added_and_trailing_done(env):
     env.pay("Q0000001", "Пост 24ч")
     env.buyer("А когда выйдет пост?")
-    assert "На вопрос ответит продавец" in fp_texts(env)[-1]
+    assert fp_texts(env)[-1].startswith("Сразу, как пришлёте пост")      # частый вопрос — бот отвечает сам
     env.buyer("Текст рекламы\nвторая строка\nготово")
     preview = fp_texts(env)[-1]
     assert "Текст рекламы\nвторая строка" in preview and "когда выйдет" not in preview and "«да»" in preview
@@ -390,12 +412,15 @@ def test_question_not_added_and_trailing_done(env):
 
 def test_duration_set_after_publish_schedules_delete(env):
     env.pay("DUR00001", "Пост в канале")               # срока в лоте нет
+    assert "Срок не указан" in env.bot.card()                     # бот сразу просит срок в карточке
     env.buyer("Текст"); env.buyer("готово"); env.buyer("да")
-    assert "укажите его" in env.admin[-1]
+    # покупатель не ждёт: ссылка уходит сразу
+    assert fp_texts(env)[-1].endswith("Подтвердить лот можете сейчас или после окончания размещения.")
     e = env.ad.get("DUR00001")
     assert e["post"]["stage"] == "published" and "delete_at" not in e["post"]
-    status, text = asyncio.run(env.ad.set_duration("DUR00001", 48))
-    assert status == "sent" and "по истечении 48 часов" in fp_texts(env)[-1]
+    n = len(fp_texts(env))
+    asyncio.run(env.ad.set_duration("DUR00001", 48))
+    assert len(fp_texts(env)) == n                               # второй раз покупателю не пишем
     e = env.ad.get("DUR00001")
     assert abs(e["post"]["delete_at"] - e["post"]["published_ts"] - 48 * 3600) < 2
 
@@ -440,7 +465,7 @@ def test_confirm_stage_ignores_thanks_and_questions(env):
     env.buyer("Наш пост"); env.buyer("готово")
     env.buyer("Спасибо")
     env.buyer("А во сколько выйдет?")
-    assert "напишите «да»" in fp_texts(env)[-1]
+    assert fp_texts(env)[-1].startswith("Сразу после вашего «да»")
     env.buyer("Хорошо")                                    # «хорошо» = согласие
     assert env.bot.channel_posts()[0][2] == "Наш пост"
 
@@ -677,3 +702,23 @@ def test_no_commands_without_order(env):
     env.run(env.ap.on_new_message(msg))
     assert fp_texts(env) == []                        # нет оплаченного заказа — бот молчит
     assert not env.ap.is_buyer_command("статус", 4242)
+
+
+def test_faq_answers_and_unknown_question_goes_to_you(env):
+    env.pay("FAQ00001", "Реклама 1/24 с закрепом")
+    env.buyer("сколько будет висеть?")
+    assert fp_texts(env)[-1] == "Пост будет в канале 24 часа, первые 1 ч — в топе (без других постов после него), с закрепом 🙂"
+    env.buyer("можно с видео?")
+    assert "Видео в чат FunPay" in fp_texts(env)[-1]
+    env.buyer("а кнопку можно?")
+    assert "Кнопка: Подписаться" in fp_texts(env)[-1]
+    from modules.ad_autopost import notification_policy
+    known = NS(chat_id=777, text="сколько будет висеть?")
+    unknown = NS(chat_id=777, text="а у вас сколько подписчиков?")
+    assert notification_policy(known) == (False, None)                 # бот ответил — вам не пересылаем
+    assert notification_policy(unknown)[0] and "Вопрос по заказу" in notification_policy(unknown)[1]
+    env.buyer("а у вас сколько подписчиков?")
+    assert fp_texts(env)[-1].startswith("Передал вопрос продавцу")
+    assert notification_policy(NS(chat_id=777, text="готово")) == (False, None)   # служебное — не пересылаем
+    env.buyer("Реклама кофейни ☕"); env.buyer("когда опубликуете?")
+    assert fp_texts(env)[-1].startswith("Уже получил: текст")          # «статус» — точнее общего ответа

@@ -142,16 +142,13 @@ async def ad_h(c: types.CallbackQuery) -> None:
     if await _deny(c):
         return
     _, _, oid, hours = c.data.split(":")
-    await c.answer("Сохранено")
-    try:
-        await c.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    if not ad.get(oid):
+        await c.answer("Заказ уже закрыт", show_alert=True); return
     res = await ad.set_duration(oid, int(hours))
-    if res[0] == "ok":
-        e = ad.get(oid)
-        await c.message.answer(ad.card_text(e), reply_markup=ad.card_kb(e))
-    else:
+    await c.answer(f"⏱ Срок: {ad_duration.human(int(hours))}" if res[0] != "error" else res[1], show_alert=res[0] == "error")
+    from modules import ad_card
+    await ad_card.refresh(oid)         # живая карточка покажет срок; кнопки выбора исчезнут
+    if res[0] == "sent":
         await _report(c.message, oid, res)
 
 
@@ -175,9 +172,10 @@ async def ad_hc_in(msg: types.Message, state: FSMContext) -> None:
     oid = (await state.get_data()).get("order_id")
     await state.clear()
     res = await ad.set_duration(oid, found[0], found[1])
+    from modules import ad_card
+    await ad_card.refresh(oid)
     if res[0] == "ok":
-        e = ad.get(oid)
-        await msg.answer(ad.card_text(e), reply_markup=ad.card_kb(e))
+        await msg.answer(f"⏱ Срок по заказу #{oid}: {ad_duration.human(found[0], found[1])} ✅")
     else:
         await _report(msg, oid, res)
 

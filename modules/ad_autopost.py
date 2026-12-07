@@ -155,7 +155,7 @@ def _spawn(coro) -> None:
 
 
 def _now_msk() -> datetime:
-    return datetime.now(MSK)
+    return datetime.fromtimestamp(time.time(), MSK)   # одни часы на всё (расписание и тексты)
 
 
 def _fmt_ts(ts: float) -> str:
@@ -241,6 +241,98 @@ def is_buyer_command(text: str, chat_id) -> bool:
         return False
     sets = _CMD_HELP | _CMD_STATUS | _CMD_SHOW | _CMD_NOPHOTO | _CMD_NOW | _CMD_LINK | _CMD_CANCEL
     return c in {w.replace("ё", "е") for w in sets}
+
+
+_Q_START = re.compile(r"^\s*(а\s+)?(как|когда|где|что|сколько|можно|почему|зачем|какой|какая|какие|будет|получится|"
+                      r"подскажите|скажите|вы|а если|если)\b", re.I)
+SILENT_STAGES = ("pending", "collect", "confirm", "ready", "approval", "queued", "publishing", "failed", "paused")
+
+
+def looks_like_question(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or len(t) > 160 or t.count("\n") > 1:
+        return False
+    return t.endswith("?") or bool(_Q_START.search(t))
+
+
+# ── Частые вопросы покупателя по заказу рекламы — бот знает ответ точно ───────
+_FAQ = [
+    ("when", re.compile(r"когда|во сколько|скоро ли|как скоро|сколько ждать|через сколько|в какое время|сегодня выйдет", re.I)),
+    ("duration", re.compile(r"сколько (будет )?(висеть|висит|провисит|стоять|держ)|на сколько|какой срок|сколько по времени|"
+                            r"когда удал|удалит|удаляете|навсегда", re.I)),
+    ("video", re.compile(r"видео|ролик|гиф|gif|кружок", re.I)),
+    ("photo", re.compile(r"фото|картин|изображ|скрин|пикч", re.I)),
+    ("button", re.compile(r"кнопк", re.I)),
+    ("repost", re.compile(r"репост|переслать|перешл", re.I)),
+    ("format", re.compile(r"жирн|форматир|премиум|эмодзи|смайл|ссылк[аиу] в (тексте|посте)", re.I)),
+]
+
+
+def faq_answer(e: dict, text: str) -> Optional[str]:
+    """Ответ на частый вопрос по заказу рекламы (или None — пусть ответит продавец)."""
+    if not looks_like_question(text):
+        return None
+    t = text.lower().replace("ё", "е")
+    topic = next((name for name, rx in _FAQ if rx.search(t)), None)
+    if topic is None:
+        return None
+    d = _duration(e)
+    p = _post(e) if e.get("post") else {}
+    st = p.get("stage")
+    if topic == "duration":
+        if not d:
+            return None
+        if d.forever:
+            return "Пост остаётся в канале навсегда 🙂"
+        top = f", первые {d.top_hours} ч — в топе (без других постов после него)" if d.top_hours else ""
+        return f"Пост будет {d.where} {ad_duration.human(d.hours, d.unit)}{top}" + (", с закрепом" if d.pin else "") + " 🙂"
+    if topic == "when":
+        if st == QUEUED:
+            return f"Опубликую {_fmt_ts(p.get('publish_at', time.time()))} по МСК 🙂"
+        if st == PUBLISHED:
+            return f"Пост уже опубликован ✅ {p.get('link', '')}"
+        if p.get("want_at"):
+            return f"Опубликую {_fmt_ts(p['want_at'])} по МСК, как вы просили 🙂"
+        if st == CONFIRM:
+            return "Сразу после вашего «да» 🙂 Если нужно другое время — напишите, например, «завтра в 18:00»."
+        return ("Сразу, как пришлёте пост и подтвердите его 🙂 Нужно другое время — напишите, например, "
+                "«завтра в 18:00».")
+    if topic == "video":
+        return ("Видео в чат FunPay, к сожалению, не отправить 🙈 Пришлите фото — или ссылку на свой пост с видео, "
+                "и я сделаю репост.")
+    if topic == "photo":
+        return "Да, фото можно — просто пришлите его сюда (до 10 штук) 🙂"
+    if topic == "button":
+        return "Можно 🙂 Напишите отдельной строкой: «Кнопка: Подписаться — https://t.me/ваш_канал»."
+    if topic == "repost":
+        return "Можно 🙂 Пришлите ссылку на ваш пост (например https://t.me/ваш_канал/123) — я перешлю его в канал."
+    if topic == "format":
+        return ("В чате FunPay текст без форматирования — опубликую как есть, эмодзи сохранятся. Нужны жирный текст "
+                "или премиум-эмодзи — опубликуйте пост у себя и пришлите ссылку на него: сделаю репост.")
+    return None
+
+
+def notification_policy(message) -> Tuple[bool, Optional[str]]:
+    """
+    Пересылать ли вам сообщение покупателя, и с какой пометкой.
+    Пока бот сам ведёт заказ рекламы, его переписка с покупателем («готово», «да», текст поста,
+    «статус»…) вам не нужна — видно в карточке. Вопросы — пересылаются с пометкой.
+    """
+    chat_id = getattr(message, "chat_id", None)
+    if not chat_id:
+        return True, None
+    with ad._lock:
+        items = [x for x in ad._load().values() if str(x.get("chat_id")) == str(chat_id)
+                 and (x.get("post") or {}).get("stage") in SILENT_STAGES]
+    if not items:
+        return True, None
+    e = sorted(items, key=lambda x: x.get("ts", 0))[0]
+    text = getattr(message, "text", "") or ""
+    if text and looks_like_question(text) and not is_buyer_command(text, chat_id):
+        if faq_answer(e, text):
+            return False, None          # бот ответил сам
+        return True, f"❓ Вопрос по заказу рекламы #{e['order_id']}"
+    return False, None
 
 
 def chats_collecting() -> set:
@@ -730,8 +822,7 @@ async def cancel_order(order_id: str, reason: str = "возврат денег")
     _save_post(order_id, p)
     ad.update(order_id, status="confirmed")
     logger.info(f"ad_autopost: заказ #{order_id} отменён ({reason}) — публикации не будет")
-    await _notify_admin(f"↩️ Заказ #{order_id} ({html.escape(e.get('buyer') or '?')}): {html.escape(reason)} — "
-                        "публикация отменена.", None)
+    # карточка заказа покажет «↩️ Возврат — публикации не будет»
     await _start_next_in_chat(e.get("chat_id"))
 
 
@@ -763,7 +854,6 @@ async def _handle_buyer(e: dict, message) -> None:
             _save_post(oid, p)
             await ad._send_to_buyer(e, "Хорошо, публикацию отменил 🙂 Пришлите новый текст поста (и фото, если "
                                        "нужно), затем напишите «готово».")
-            await _notify_admin(f"🔄 Покупатель по заказу #{oid} попросил переделать пост — собираю заново.", None)
         else:
             _save_post(oid, p)
         return
@@ -790,14 +880,20 @@ async def _handle_buyer(e: dict, message) -> None:
             await ad._send_to_buyer(e, f"Хорошо, опубликую {_fmt_ts(want)} по МСК 🙂{tail}")
             return
 
-    # Короткий вопрос — не часть поста (вы увидите его в уведомлении и ответите сами)
-    if text and not image and stage == COLLECT and _is_question(text):
+    # Вопрос — не часть поста: частые вопросы бот закрывает сам, остальные — вам (пересылаются с пометкой)
+    if text and not image and stage in (COLLECT, CONFIRM) and looks_like_question(text) \
+            and not repost_request(text, _is_repost_lot(e)):
+        ans = faq_answer(e, text)
         _save_post(oid, p)
-        if not p.get("question_hint"):
+        if ans:
+            await ad._send_to_buyer(e, ans)
+        elif not p.get("question_hint"):
             p["question_hint"] = True
             _save_post(oid, p)
-            await ad._send_to_buyer(e, "Пришлите, пожалуйста, сам текст поста (и фото, если нужно), затем "
-                                       "напишите «готово» 🙂 На вопрос ответит продавец здесь же.")
+            hint = ("Когда пост будет готов — напишите «готово»." if has_content and stage == COLLECT else
+                    "Если пост верный — напишите «да»." if stage == CONFIRM else
+                    "А пока пришлите, пожалуйста, текст поста (и фото, если нужно), затем напишите «готово».")
+            await ad._send_to_buyer(e, f"Передал вопрос продавцу — он ответит здесь же 🙂 {hint}")
         return
 
     if text and not image and stage in (COLLECT, CONFIRM):
@@ -842,12 +938,13 @@ async def _handle_buyer(e: dict, message) -> None:
             await _show_preview(e, p)
             return
         if stage == CONFIRM and (_is(_YES, text) or _is(_DONE, text)):
-            p.update(stage=APPROVAL if cfg().require_approval else READY, stage_ts=time.time())
+            p.update(stage=APPROVAL if cfg().require_approval else READY, stage_ts=time.time(),
+                     approved_ts=time.time())
             _save_post(oid, p)
             _spawn(request_publish(oid))
             return
-        if stage == CONFIRM and (_is_ack(text) or _is_question(text)):
-            # «Спасибо», «а во сколько выйдет?» — не правка поста
+        if stage == CONFIRM and _is_ack(text):
+            # «Спасибо», «ок, спасибо» — не правка поста
             _save_post(oid, p)
             if not p.get("confirm_hint"):
                 p["confirm_hint"] = True
@@ -922,9 +1019,8 @@ def _preview_text(e: dict, p: dict, updated: bool = False, prefilled: bool = Fal
     if _is_story(e):
         lines.append("📲 Это реклама в истории — опубликую историю и пришлю вам ссылку")
     if d:
-        place = f"{'реклама в истории' if d.where == 'в истории' else 'в канале'}: {ad_duration.human(d.hours, d.unit)}"
-        lines.append(f"⏱ Размещение {place}" + (f", топ {d.top_hours} ч" if d.top_hours else "")
-                     + (", с закрепом" if d.pin else ""))
+        lines.append(f"⏱ Размещение: {ad_duration.human(d.hours, d.unit)} {d.where}"
+                     + (f", первые {d.top_hours} ч — в топе" if d.top_hours else "") + (", с закрепом" if d.pin else ""))
     lines += ["", "Всё верно? Напишите «да» — и я опубликую."]
     lines.append("Если пост другой — просто пришлите новый текст (и фото)." if prefilled
                  else "Чтобы начать заново — напишите «заново».")
@@ -1019,7 +1115,7 @@ async def request_publish(order_id: str, approved: bool = False, now: bool = Fal
                 await ad._send_to_buyer(e, "Спасибо! Пост передан на проверку — опубликую в ближайшее время 🙌")
                 await _notify_admin(_approval_card(e, p), _kb_approval(order_id))
                 return
-            if not now:
+            if not now and not _is_story(e):      # история не занимает ленту — очередь «топа» не нужна
                 when, reason = planned_time(order_id)
                 if when - time.time() > 30:
                     already = p.get("stage") == QUEUED and abs(p.get("publish_at", 0) - when) < 60
@@ -1028,9 +1124,7 @@ async def request_publish(order_id: str, approved: bool = False, now: bool = Fal
                     if not already:
                         await ad._send_to_buyer(e, f"Спасибо! Ваш пост будет опубликован {_fmt_ts(when)} по МСК — "
                                                    f"{reason}. Я пришлю ссылку сразу после публикации.")
-                        await _notify_admin(f"🕒 Пост по заказу #{order_id} ({html.escape(e.get('buyer') or '?')}) "
-                                            f"в очереди: {_fmt_ts(when)} МСК — {html.escape(reason)}.",
-                                            _kb_post(order_id, queued=True))
+                        pass   # карточка заказа покажет «🕒 В очереди»
                     return
             p.update(stage=PUBLISHING, stage_ts=time.time())
             _save_post(order_id, p)
@@ -1180,24 +1274,15 @@ async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: 
     logger.info(f"📣 Пост по заказу #{order_id} опубликован: {link}")
 
     status, info = await ad.attach_link(order_id, link)
-    buyer_note = {"sent": "Покупателю отправлены ссылка и срок ✅",
-                  "need_duration": "⏱ Не нашёл срок размещения — укажите его, и я напишу покупателю"}.get(
-        status, f"⚠️ Ссылку покупателю отправить не удалось: {html.escape(info)}")
-    extra = list(notes or [])
+    warn = list(notes or [])
     if lost:
-        extra.append(f"⚠️ Не удалось скачать фото: {lost} шт.")
-    if p.get("delete_at"):
-        extra.append(f"🗑 Удалю пост {_fmt_ts(p['delete_at'])} МСК")
-    if p.get("top_until") and p["top_until"] > now:
-        extra.append(f"🔝 В топе до {_fmt_ts(p['top_until'])} — новую рекламу поставлю после")
-    card = (f"📣 <b>Опубликовано</b>: {html.escape(link)}\n"
-            f"🛒 {html.escape(e.get('lot') or '')}\n👤 {html.escape(e.get('buyer') or '?')} · заказ #{order_id}"
-            f"{pin_note}\n" + ("\n".join(extra) + "\n" if extra else "") + f"\n{buyer_note}")
-    kb = _kb_post(order_id)
-    if status == "need_duration":
-        from bot.handlers.ad_orders import _dur_kb
-        kb = _dur_kb(order_id)
-    await _notify_admin(card, kb)
+        warn.append(f"⚠️ Не удалось скачать фото: {lost} шт. — пост вышел без них")
+    if pin_note.startswith("\n⚠️"):
+        warn.append(pin_note.strip())
+    if status == "error":
+        warn.append(f"⚠️ Ссылку покупателю отправить не удалось: {html.escape(info)} — отправьте вручную: {html.escape(link)}")
+    if warn:   # всё хорошо — достаточно живой карточки; есть проблема — отдельное сообщение
+        await _notify_admin(f"📣 Пост по заказу #{order_id} опубликован, но:\n" + "\n".join(warn), _kb_post(order_id))
     await _start_next_in_chat(e.get("chat_id"))
 
 
@@ -1441,13 +1526,12 @@ async def _tick() -> None:
                         await _notify_admin(f"⚠️ Не смог открепить пост #{oid}: {html.escape(err)}", None)
                 if p.get("delete_at") and p["delete_at"] <= now and not p.get("deleted"):
                     ok, err = await delete_post(oid)
-                    msg = (f"🗑 Срок размещения по заказу #{oid} ({html.escape(e.get('buyer') or '?')}) закончился — "
-                           f"пост удалён из канала." if ok else f"⚠️ {html.escape(err)}")
-                    if not ok:
+                    if not ok:   # удалилось — видно в карточке; не удалилось — нужен вы
                         p = _post(ad.get(oid) or e)
                         p.pop("delete_at", None)
                         _save_post(oid, p)
-                    await _notify_admin(msg, None)
+                        await _notify_admin(f"⚠️ Срок по заказу #{oid} закончился, но удалить пост не вышло: "
+                                            f"{html.escape(err)}", None)
             elif st in (COLLECT, CONFIRM) and not p.get("reminded") and now - p.get("stage_ts", now) > remind_sec:
                 if st == COLLECT and (post_text(p) or p["images"]):
                     if now - p.get("last_content_ts", now) < remind_sec:
