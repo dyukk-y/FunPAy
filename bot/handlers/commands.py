@@ -43,7 +43,7 @@ async def cmd_profile(msg: types.Message) -> None:
         return
     fp = config_manager.settings.funpay
     if not funpay_client.account:
-        await msg.answer("❌ Бот не подключён к FunPay.")
+        await msg.answer(_NOT_CONNECTED)
         return
     bal = await funpay_client.aget_balance()
     active = await funpay_client.aget_active_orders_count()
@@ -58,11 +58,17 @@ async def cmd_profile(msg: types.Message) -> None:
     await msg.answer(text, disable_web_page_preview=True)
 
 
+_NOT_CONNECTED = "🔴 FunPay не подключён — пришлите golden_key: /golden_key"
+
+
 # ─── /balance ────────────────────────────────────────────────────────────────
 
 @router.message(Command("balance"))
 async def cmd_balance(msg: types.Message) -> None:
     if not _ensure(msg):
+        return
+    if not funpay_client.account:
+        await msg.answer(_NOT_CONNECTED)
         return
     bal = await funpay_client.aget_balance()
     await msg.answer(

@@ -283,7 +283,11 @@ async def sb_kb(c: types.CallbackQuery, state: FSMContext) -> None:
     if await _deny(c):
         return
     await state.clear()
-    page = int(c.data.split(":")[2])
+    await _show_kb(c, int(c.data.split(":")[2]))
+    await c.answer()
+
+
+async def _show_kb(c: types.CallbackQuery, page: int) -> None:
     items = sb.list_answers()
     pages = max(1, (len(items) + PAGE - 1) // PAGE)
     page = max(0, min(page, pages - 1))
@@ -307,7 +311,6 @@ async def sb_kb(c: types.CallbackQuery, state: FSMContext) -> None:
     rows.append([("➕ Добавить вручную", "sb:add"), ("🤖 Авто для частых", "sb:autoall")])
     rows.append(BACK)
     await _edit(c, text, _kb(rows))
-    await c.answer()
 
 
 def _entry_text(a: sb.Answer) -> str:
@@ -366,8 +369,8 @@ async def sb_autoall(c: types.CallbackQuery, state: FSMContext) -> None:
             sb.update_answer(a.id, auto=True)
             n += 1
     await c.answer(f"Включено «авто» для {n} ответов, которые встречались 3+ раза (кроме 🔒).", show_alert=True)
-    c.data = "sb:kb:0"
-    await sb_kb(c, state)
+    await state.clear()
+    await _show_kb(c, 0)
 
 
 @router.callback_query(F.data.startswith("sb:ed:"))
@@ -376,8 +379,8 @@ async def sb_entry_del(c: types.CallbackQuery, state: FSMContext) -> None:
         return
     sb.delete_answer(int(c.data.split(":")[2]))
     await c.answer("Удалено")
-    c.data = "sb:kb:0"
-    await sb_kb(c, state)
+    await state.clear()
+    await _show_kb(c, 0)
 
 
 @router.callback_query(F.data.startswith("sb:ee:"))

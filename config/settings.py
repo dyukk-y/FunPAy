@@ -366,7 +366,7 @@ class AdPostSettings(BaseModel):
 class WatermarkSettings(BaseModel):
     """Водяной знак на исходящие сообщения бота."""
     enabled: bool = False
-    text: str = "\n\n— Отправлено через FunPayBot"
+    text: str = "\n\n— Help Funpay by yasha"
 
 
 class NotificationSettings(BaseModel):
@@ -438,7 +438,7 @@ class LotReplaceRule(BaseModel):
 
 class LotTextsSettings(BaseModel):
     """Автообновление текстов лотов по расписанию (время — МСК)."""
-    enabled: bool = False                 # еженедельный автозапуск
+    enabled: bool = True                  # еженедельный автозапуск (первый — в ближайший слот после установки)
     weekday: int = 0                      # 0 = понедельник … 6 = воскресенье
     hour: int = 4
     minute: int = 0
@@ -608,6 +608,12 @@ class ConfigManager:
                     settings.ad_post.channel_id = AdPostSettings().channel_id
                 settings.ad_post.enabled = True
                 migrations["fork_auto_v2"] = True
+                need_save = True
+
+            # Форк v6: еженедельное обновление счётчика в лотах включено (первый запуск — в следующий слот)
+            if not migrations.get("fork_lot_auto_v6"):
+                settings.lot_texts.enabled = True
+                migrations["fork_lot_auto_v6"] = True
                 need_save = True
 
             # Форк v5: в инструкции — подсказка про «помощь» (если вы её не меняли)

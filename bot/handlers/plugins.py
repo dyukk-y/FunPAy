@@ -280,15 +280,23 @@ BUILTIN_COMMANDS = {
 }
 
 
-@router.message(F.text.startswith("/"))
+def _cmd_name(text: str | None) -> str:
+    parts = (text or "").split()
+    return parts[0].lstrip("/").split("@")[0].lower() if parts else ""
+
+
+def _is_plugin_command(msg: types.Message) -> bool:
+    """Только «чужие» команды: встроенные (/start, /menu…) сюда не попадают вовсе,
+    иначе этот хендлер поглотил бы их и до настоящего обработчика дело не дошло бы."""
+    text = msg.text or ""
+    return (text.startswith("/") and _cmd_name(text) not in BUILTIN_COMMANDS
+            and is_authorized(msg.from_user.id))
+
+
+@router.message(F.text, _is_plugin_command)
 async def plugin_command_dispatcher(msg: types.Message, state: FSMContext) -> None:
     """Перехватывает команды и направляет их в плагин (если он включён)."""
-    if not is_authorized(msg.from_user.id):
-        return
-
-    cmd = (msg.text or "").split()[0].lstrip("/").split("@")[0].lower()
-    if cmd in BUILTIN_COMMANDS:
-        return  # это встроенная команда — её обработают другие хендлеры
+    cmd = _cmd_name(msg.text)
 
     # Активный обработчик плагина
     handler = plugin_manager.get_command(cmd)

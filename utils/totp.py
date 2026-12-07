@@ -80,7 +80,7 @@ def verify(secret: str, code: str, *, window: int = 1, period: int = 30, digits:
 # URL для добавления в authenticator-приложения
 # ──────────────────────────────────────────────────────────────────────────────
 
-def otpauth_url(secret: str, issuer: str = "PaltoFunPayBot", account: str = "user") -> str:
+def otpauth_url(secret: str, issuer: str = "Help Funpay by yasha", account: str = "user") -> str:
     """
     Создаёт otpauth:// URL который можно открыть в Google Authenticator
     или показать в виде QR-кода.

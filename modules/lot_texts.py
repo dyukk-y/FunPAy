@@ -519,6 +519,12 @@ class LotTextsScheduler:
         if not cfg.enabled or is_running():
             return
         ts = now_msk()
+        if not cfg.last_auto_run:
+            # Только что включили/установили: не дёргаем лоты сразу, ждём ближайшего слота по расписанию
+            # (обновить прямо сейчас — кнопка «🚀 Обновить сейчас»).
+            cfg.last_auto_run = ts.isoformat(timespec="seconds")
+            config_manager.save()
+            return
         slot = last_slot(ts)
         if ts - slot > self.CATCH_UP:
             return

@@ -470,6 +470,17 @@ def _main_safe() -> None:
                 except Exception as e:
                     logger.warning(f"Не удалось настроить прокси для Telegram: {e}")
 
+            # TELEGRAM_API_URL — свой сервер Bot API (локальный telegram-bot-api или тестовый стенд)
+            api_url = (os.environ.get("TELEGRAM_API_URL") or "").strip()
+            if api_url:
+                from aiogram.client.telegram import TelegramAPIServer
+                server = TelegramAPIServer.from_base(api_url.rstrip("/"))
+                if session is not None:
+                    session.api = server
+                else:
+                    session = AiohttpSession(api=server)
+                logger.info(f"Telegram Bot API: {api_url}")
+
             bot = Bot(
                 token=config_manager.settings.telegram.token,
                 default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -480,44 +491,8 @@ def _main_safe() -> None:
             from modules.notifications import set_bot
             set_bot(bot)
 
-            from bot.handlers.setup import router as setup_router
-            from bot.handlers.commands import router as commands_router
-            from bot.handlers.menu import router as menu_router
-            from bot.handlers.auth import router as auth_router
-            from bot.handlers.quick_reply import router as qr_router
-            from bot.handlers.plugins import router as plugins_router
-            from bot.handlers.twofa import router as twofa_router
-            from bot.middleware import AuditMiddleware, TwoFAMiddleware, ErrorMiddleware
-
-            # Middleware для всех событий (audit + error + 2FA)
-            # ErrorMiddleware первая — она ловит все исключения
-            dp.message.middleware(ErrorMiddleware())
-            dp.callback_query.middleware(ErrorMiddleware())
-            dp.message.middleware(AuditMiddleware())
-            dp.callback_query.middleware(AuditMiddleware())
-            dp.message.middleware(TwoFAMiddleware())
-            dp.callback_query.middleware(TwoFAMiddleware())
-
-            from bot.handlers.golden_key import router as golden_key_router
-            from bot.handlers.lot_texts import router as lot_texts_router
-            from bot.handlers.sales_brain import router as sales_brain_router
-            from bot.handlers.ad_orders import router as ad_orders_router
-            from bot.handlers.ad_autopost import router as ad_autopost_router
-            from bot.handlers.work_mode import router as work_mode_router
-
-            dp.include_router(setup_router)
-            dp.include_router(twofa_router)      # /login, /2fa_setup и т.д. — до auth
-            dp.include_router(golden_key_router) # 🔑 смена golden_key с телефона
-            dp.include_router(work_mode_router)    # 🤖/✋ автоматический / ручной режим
-            dp.include_router(ad_autopost_router)  # 📣 кнопки автопубликации
-            dp.include_router(ad_orders_router)  # 📢 заказы рекламы (ссылка на пост)
-            dp.include_router(lot_texts_router)  # 📝 тексты и цены лотов
-            dp.include_router(sales_brain_router)  # 🧠 анализ переписки и автопродажи
-            dp.include_router(commands_router)
-            dp.include_router(qr_router)         # быстрый ответ из TG — до menu/auth
-            dp.include_router(menu_router)
-            dp.include_router(plugins_router)    # /plugins + диспатчер команд плагинов
-            dp.include_router(auth_router)       # catch-all для неавторизованных — последним
+            from bot.dispatcher import setup_dispatcher
+            setup_dispatcher(dp)
 
             try:
                 await bot.set_my_commands(BOT_COMMANDS)

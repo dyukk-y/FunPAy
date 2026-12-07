@@ -380,28 +380,33 @@ async def channel_status(force: bool = False) -> Tuple[bool, str]:
     if bot is None:
         return False, "Telegram-бот ещё не запущен"
     try:
-        chat = await bot.get_chat(c.channel_id)
         me = await bot.get_me()
         member = await bot.get_chat_member(c.channel_id, me.id)
-        uname = getattr(chat, "username", None) or ""
-        title = getattr(chat, "title", None) or ""
+        try:
+            chat = await bot.get_chat(c.channel_id)
+            uname = getattr(chat, "username", None) or ""
+            title = getattr(chat, "title", None) or ""
+        except Exception as e:      # название/username — не критично: права уже проверены выше
+            if type(e).__name__ != "ClientDecodeError":
+                raise
+            uname, title = c.channel_username, c.channel_title
         if (uname, title) != (c.channel_username, c.channel_title):
             c.channel_username, c.channel_title = uname, title
             config_manager.save()
         status = getattr(member, "status", "")
         status = getattr(status, "value", status)
         if status == "creator":
-            ok, msg = True, f"✅ Канал «{title}»: бот — владелец"
+            ok, msg = True, f"✅ Канал «{title or c.channel_id}»: бот — владелец"
         elif status == "administrator":
             missing = [name for attr, name in (("can_post_messages", "публикация сообщений"),
                                                ("can_edit_messages", "редактирование (нужно для закрепа)"),
                                                ("can_delete_messages", "удаление сообщений"))
                        if not getattr(member, attr, False)]
             if "публикация сообщений" in missing:
-                ok, msg = False, f"⚠️ Канал «{title}»: у бота нет права «публикация сообщений»"
+                ok, msg = False, f"⚠️ Канал «{title or c.channel_id}»: у бота нет права «публикация сообщений»"
             else:
                 ok = True
-                msg = f"✅ Канал «{title}» подключён" + (f" (нет прав: {', '.join(missing)})" if missing else "")
+                msg = f"✅ Канал «{title or c.channel_id}» подключён" + (f" (нет прав: {', '.join(missing)})" if missing else "")
         else:
             msg = f"⚠️ Бот не админ канала «{title or c.channel_id}» — добавьте его администратором"
         if ok and not uname:

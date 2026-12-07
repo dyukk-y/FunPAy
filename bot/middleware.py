@@ -181,3 +181,28 @@ class ErrorMiddleware(BaseMiddleware):
                     await event.answer("❌ Произошла ошибка. Подробности отправлены админу.")
             except Exception:
                 pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Команда сбрасывает «ожидание ввода»
+# ──────────────────────────────────────────────────────────────────────────────
+
+class CommandResetsStateMiddleware(BaseMiddleware):
+    """Если бот ждал от вас ввод (ключ, текст, число…), а вы прислали команду
+    (/menu, /ads…) — ожидание отменяется и команда выполняется как обычно,
+    а не принимается за введённое значение. Пароль и код 2FA не трогаем."""
+
+    KEEP_PREFIXES = ("AuthStates:", "TwoFAStates:")
+
+    async def __call__(self, handler, event: TelegramObject, data: Dict[str, Any]) -> Any:
+        try:
+            text = getattr(event, "text", None) or ""
+            state = data.get("state")
+            if text.startswith("/") and state is not None:
+                cur = await state.get_state()
+                if cur and not cur.startswith(self.KEEP_PREFIXES):
+                    await state.clear()
+                    data["raw_state"] = None      # фильтры состояний читают именно его
+        except Exception as e:
+            logger.debug(f"state reset middleware: {e}")
+        return await handler(event, data)
