@@ -257,13 +257,21 @@ async def refresh(order_id: str) -> None:
     if _last.get(order_id) == key:
         return
     _last[order_id] = key
+    lost = []
     for uid, mid in msgs.items():
         try:
             await bot.edit_message_text(text=text, chat_id=int(uid), message_id=int(mid), reply_markup=kb,
                                         parse_mode="HTML", disable_web_page_preview=True)
         except Exception as ex:
-            if "not modified" not in str(ex).lower():
-                logger.debug(f"ad_card: правка карточки #{order_id}: {ex}")
+            err = str(ex).lower()
+            if "not modified" in err:
+                continue
+            if "not found" in err or "can't be edited" in err or "message_id_invalid" in err:
+                lost.append(uid)          # карточку удалили в чате — пришлём новую
+            logger.debug(f"ad_card: правка карточки #{order_id}: {ex}")
+    if lost:
+        ad.update(order_id, card_msgs={u: m for u, m in msgs.items() if u not in lost}, _no_card=True)
+        await send(order_id)
 
 
 def schedule(order_id: str, delay: float = 0.7) -> None:

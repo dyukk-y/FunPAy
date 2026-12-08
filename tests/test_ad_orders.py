@@ -170,3 +170,30 @@ def test_migration_sets_confirm_texts(tmp_path):
     data["order_confirm_reply"]["text"] = "мой текст"
     p.write_text(json.dumps(data), encoding="utf-8")
     assert ConfigManager(p).settings.order_confirm_reply.text == "мой текст"
+
+
+@pytest.mark.parametrize("title,hours,top,pin_hours", [
+    ("Закреп на 12 часов + пост на 3 суток", 72, 0, 12),      # срок закрепа — не срок поста
+    ("Пост 1 час в топе, 24 часа в ленте", 24, 1, 0),         # «1 час в топе» — это топ
+    ("Реклама 1/48 без удаления", -1, 1, 0),                  # без удаления — навсегда
+    ("Пост 48ч, 12 часов в закрепе", 48, 0, 12),
+    ("Закреп на 3 дня", 72, 0, 72),                           # срок закрепа и есть срок
+    ("Пост навсегда, топ 2 часа", -1, 2, 0),
+])
+def test_duration_post_vs_pin_and_top(title, hours, top, pin_hours):
+    from utils import ad_duration as d
+    x = d.detect(title)
+    assert (x.hours, x.top_hours, x.pin_hours) == (hours, top, pin_hours)
+
+
+@pytest.mark.parametrize("title,is_ad", [
+    ("Продажа канала 5к подписчиков", False),
+    ("Аккаунт Telegram с каналом", False),
+    ("Telegram Premium 3 месяца", False),
+    ("Реклама в Telegram канале, пост 1/24", True),
+    ("Размещение в канале 24ч", True),
+    ("Сторис в канале", True),
+])
+def test_is_ad_lot(title, is_ad):
+    from utils.ad_duration import is_ad_lot
+    assert is_ad_lot(title) is is_ad

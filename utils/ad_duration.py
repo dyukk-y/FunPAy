@@ -48,9 +48,25 @@ def _norm(text: str) -> str:
     return (text or "").replace("ё", "е").replace("Ё", "Е").replace("\xa0", " ")
 
 
+# Сроки, которые относятся НЕ к размещению поста, а к закрепу или топу:
+# «закреп на 12 часов + пост на 3 суток», «1 час в топе, 24 часа в ленте»
+_NOT_POST_SPANS = re.compile(
+    r"закреп\w*\s*(?:на\s*)?\d{1,4}\s*(?:ч\b|час\w*|сут\w*|д\b|дн\w*|день)"
+    r"|\bтоп\w*\s*(?:на\s*)?\d{1,2}\s*(?:ч\b|час\w*)"
+    r"|\d{1,2}\s*(?:ч\b|час\w*)\s*(?:в\s*)?топ\w*"
+    r"|\d{1,4}\s*(?:ч\b|час\w*|сут\w*|д\b|дн\w*|день)\s*(?:в\s*)?закреп\w*", re.I)
+_FOREVER_WORDS = re.compile(r"\b(?:навсегда|навечно|без удаления|не удаля\w*|forever|permanent)\b", re.I)
+
+
 def find_duration(text: str):
-    """(часы или FOREVER, единица) из текста; None — срока в тексте нет."""
+    """(часы или FOREVER, единица) из текста; None — срока в тексте нет.
+    Срок закрепа/топа учитывается, только если другого срока нет («Закреп на 3 дня» — это и есть срок)."""
     t = _norm(text)
+    masked = _NOT_POST_SPANS.sub(lambda m: " " * len(m.group(0)), t)
+    return _find(masked) or _find(t)
+
+
+def _find(t: str):
     best = None  # (позиция, часы, единица) — берём самое раннее упоминание
     for rx, mult, unit in _UNITS:
         for m in rx.finditer(t):
@@ -68,8 +84,9 @@ def find_duration(text: str):
 
 # «1/24», «2/48», «1/0» — формат рекламы: часы в топе / часы в ленте (0 — без удаления)
 _TOP_FEED = re.compile(r"(?<![\d.,/])(\d{1,2})\s*/\s*(\d{1,3})(?![\d.,/])")
-_TOP_WORDS = re.compile(r"\bтоп\w*\s*(?:на\s*)?(\d{1,2})\s*(?:ч|час)", re.I)
+_TOP_WORDS = re.compile(r"\bтоп\w*\s*(?:на\s*)?(\d{1,2})\s*(?:ч|час)|(\d{1,2})\s*(?:ч\b|час\w*)\s*(?:в\s*)?топ", re.I)
 _PIN = re.compile(r"закреп|закрепл|\bpin", re.I)
+_PIN_HOURS_AFTER = re.compile(r"(\d{1,4})\s*(ч\b|час\w*|сут\w*|д\b|дн\w*|день)\s*(?:в\s*)?закреп", re.I)
 _PIN_HOURS = re.compile(r"закреп\w*\s*(?:на\s*)?(\d{1,4})\s*(ч\b|час\w*|сут\w*|д\b|дн\w*|день)", re.I)
 
 
@@ -90,10 +107,10 @@ def _extras(full: str, d: Duration) -> Duration:
     if not d.top_hours:
         m = _TOP_WORDS.search(t)
         if m:
-            d.top_hours = int(m.group(1))
+            d.top_hours = int(m.group(1) or m.group(2))
     if _PIN.search(t):
         d.pin = True
-        m = _PIN_HOURS.search(t)
+        m = _PIN_HOURS.search(t) or _PIN_HOURS_AFTER.search(t)
         if m:
             n = int(m.group(1))
             d.pin_hours = n * (24 if not m.group(2).lower().startswith("ч") else 1)
@@ -107,7 +124,8 @@ def detect(title: str, description: str = "", params: str = "", default_hours: O
     for src, text in (("название лота", title), ("параметры лота", params), ("описание лота", description)):
         tf = _top_feed(text)
         if tf:
-            return _extras(full, Duration(tf[1], where, src, "hour", top_hours=tf[0]))
+            feed = FOREVER if _FOREVER_WORDS.search(_norm(text)) else tf[1]   # «1/48 без удаления»
+            return _extras(full, Duration(feed, where, src, "hour", top_hours=tf[0]))
         found = find_duration(text)
         if found is not None:
             return _extras(full, Duration(found[0], where, src, found[1]))
@@ -185,7 +203,7 @@ def until_phrase(d: Duration) -> str:
 # ──────────────────────────────────────────────────────────────────────────────
 
 _AD_LOT = re.compile(
-    r"реклам|\bпост|канал|истори|сторис|stories|\bstory|закреп|упомина|размещ|пиар|\bвп\b|репост|repost|"
+    r"реклам|\bпост|истори|сторис|stories|\bstory|закреп|упомина|размещ|пиар|\bвп\b|репост|repost|"
     r"(?<![\d.,/])\d{1,2}\s*/\s*\d{1,3}(?![\d.,/])",
     re.I,
 )
