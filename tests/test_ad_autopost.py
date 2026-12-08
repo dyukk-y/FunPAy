@@ -177,7 +177,7 @@ def env(tmp_path, monkeypatch):
         run(ad.on_paid(NS(id=oid, chat_id=chat, buyer_username=buyer, price=500, description=title)))
 
     def buyer(text=None, image=None, chat=777, mid=None, author="Vasya"):
-        msg = NS(id=mid or next(_ids), chat_id=chat, author_id=BUYER_ID, author=author, chat_name=author,
+        msg = NS(id=next(_ids) if mid is None else mid, chat_id=chat, author_id=BUYER_ID, author=author, chat_name=author,
                  text=text, image_link=image, by_bot=False, type=None)
         run(ap.on_new_message(msg))
 
@@ -593,12 +593,17 @@ def test_button_under_post(env):
     assert kb[0][0].text == "Подписаться" and kb[0][0].url == "https://t.me/buyerchan"
 
 
-def test_button_with_album_warns(env):
+def test_button_with_album(env):
+    """У альбома Telegram не даёт кнопок — текст с кнопкой выходит сразу под альбомом."""
     env.pay("BTN00002", "Пост 24ч")
     env.buyer(image="https://sfunpay.com/1.jpg"); env.buyer(image="https://sfunpay.com/2.jpg")
     env.buyer("Подпись\nКнопка: Купить — https://shop.example"); env.buyer("готово"); env.buyer("да")
-    assert env.bot.channel_posts()[0][0] == "send_media_group"
-    assert "не даёт добавить кнопки" in env.admin[-1]
+    posts = env.bot.channel_posts()
+    assert posts[0][0] == "send_media_group" and posts[0][2] == [None, None]
+    assert posts[1][0] == "send_message" and posts[1][2] == "Подпись"
+    assert posts[1][3]["reply_markup"].inline_keyboard[0][0].url == "https://shop.example"
+    e = env.ad.get("BTN00002")
+    assert len(e["post"]["message_ids"]) == 3          # удаление по сроку уберёт и альбом, и текст
 
 
 # ─── 🔐 Без оплаты — ничего; 🗣 слова-команды покупателя ─────────────────────
@@ -774,3 +779,113 @@ def test_thumbs_up_before_post_is_ignored(env):
     assert len(fp_texts(env)) == n                          # не пост — ждём текст молча
     env.buyer("Реклама студии йоги"); env.buyer("👍")       # теперь «👍» = «готово»
     assert "Проверьте, пожалуйста, пост" in fp_texts(env)[-1] and "Реклама студии йоги" in fp_texts(env)[-1]
+
+
+# ─── 🔐 Дыры, закрытые при проверке ──────────────────────────────────────────
+
+def test_never_publish_after_cancel_or_refund(env):
+    """Отмена / возврат / ручной режим: публикации нет — ни из планировщика, ни по кнопке."""
+    env.cfg.require_approval = True                 # пост остановится на проверке
+    env.pay("SAFE0001", "Пост 24ч")
+    env.buyer("Текст рекламы, достаточно длинный, чтобы быть постом"); env.buyer("готово"); env.buyer("да")
+    assert env.ad.get("SAFE0001")["post"]["stage"] == env.ap.APPROVAL
+    env.buyer("отменить заказ")
+    assert env.ad.get("SAFE0001")["post"]["stage"] == env.ap.PAUSED
+    env.run(env.ap.request_publish("SAFE0001", approved=True))
+    env.run(env.ap.request_publish("SAFE0001", approved=True, now=True))
+    assert env.bot.channel_posts() == []
+    env.run(env.ap.cancel_order("SAFE0001"))
+    p = env.ad.get("SAFE0001")["post"]
+    p.update(stage=env.ap.FAILED, retries=0, stage_ts=0)   # старая кнопка «🔁 Повторить» после возврата
+    env.ap._save_post("SAFE0001", dict(p, stage=env.ap.CANCELLED))
+    env.run(env.ap.request_publish("SAFE0001", approved=True, now=True))
+    env.run(env.ap._tick())
+    assert env.bot.channel_posts() == []
+
+
+def test_buyer_text_is_not_executed_as_variables(env):
+    """«$sleep=…» / «$username» в посте покупателя — просто текст, а не команды бота."""
+    env.pay("VARS0001", "Пост 24ч")
+    env.buyer("Скидка $sleep=5 только сегодня, пишите $username в лс — лучший магазин")
+    env.buyer("готово")
+    assert "Скидка $sleep=5 только сегодня, пишите $username в лс" in fp_texts(env)[-1]
+
+
+def test_interrupted_publish_is_not_repeated_blindly(env):
+    """Перезапуск посреди публикации: пост мог выйти — бот не публикует второй раз сам, а спрашивает вас."""
+    env.pay("HALT0001", "Пост 24ч")
+    env.buyer("Текст рекламы, достаточно длинный, чтобы быть постом"); env.buyer("готово")
+    p = env.ad.get("HALT0001")["post"]
+    p.update(stage=env.ap.PUBLISHING, stage_ts=env.clock["t"])
+    env.ap._save_post("HALT0001", p)
+    env.clock["t"] += 700
+    env.run(env.ap._tick())
+    env.clock["t"] += 3600
+    env.run(env.ap._tick())
+    assert env.bot.channel_posts() == []
+    assert env.ad.get("HALT0001")["post"]["stage"] == env.ap.FAILED
+    assert "прервалась" in env.admin[-1]
+
+
+def test_messages_in_queue_reach_you(env):
+    """Пост ждёт публикации — правка или вопрос покупателя не теряются: подсказка ему и сообщение вам."""
+    env.pay("QMSG0001", "Пост 24ч")
+    env.buyer("Текст рекламы, достаточно длинный, чтобы быть постом"); env.buyer("завтра в 18:00")
+    env.buyer("готово"); env.buyer("да")
+    assert env.ad.get("QMSG0001")["post"]["stage"] == env.ap.QUEUED
+    env.buyer("Поменяйте пожалуйста цену в тексте на 500 рублей")
+    assert "напишите «заново»" in fp_texts(env)[-1]
+    msg = NS(chat_id=777, text="Поменяйте пожалуйста цену в тексте на 500 рублей")
+    assert env.ap.notification_policy(msg) == (True, "💬 Сообщение по заказу рекламы #QMSG0001")
+    assert env.ap.notification_policy(NS(chat_id=777, text="спасибо")) == (False, None)
+
+
+def test_repost_can_be_published_now_by_button(env):
+    import asyncio as aio
+    from bot.handlers import ad_autopost as h
+    env.pay("RPNOW001", "Репост в канал 24ч")
+    env.buyer("https://t.me/somechannel/55")
+    answers = []
+
+    class C:
+        data = "ap:go:RPNOW001"
+        from_user = NS(id=111)
+        message = None
+
+        async def answer(self, text="", show_alert=False):
+            answers.append(text)
+    env.run(h.ap_go(C()))
+    assert answers == ["Публикую…"]
+    assert env.bot.channel_posts()[0][0] == "forward"
+
+
+def test_fallback_mode_reads_full_messages_from_history(env, monkeypatch):
+    """Запасной режим FunPay (сообщение без ID, текст из превью): берём полный текст и фото из истории."""
+    env.pay("FALL0001", "Пост 24ч")
+    full = "Длинный рекламный текст " * 20
+    monkeypatch.setattr(FakeAccount, "history", [
+        NS(id=900, author_id=ME, text="Спасибо за покупку!", image_link=None, chat_id=777, author="me"),
+        NS(id=901, author_id=BUYER_ID, text=full, image_link=None, chat_id=777, author="Vasya"),
+        NS(id=902, author_id=BUYER_ID, text=None, image_link="https://sfunpay.com/a.jpg", chat_id=777, author="Vasya"),
+    ])
+    env.buyer("Изображение", mid=0)                  # так выглядит фото в превью списка чатов
+    p = env.ad.get("FALL0001")["post"]
+    assert env.ap.post_text(p) == full.strip() and p["images"] == ["https://sfunpay.com/a.jpg"]
+    env.buyer("Изображение", mid=0)                  # повтор того же события — ничего не дублируется
+    p = env.ad.get("FALL0001")["post"]
+    assert len(p["texts"]) == 1 and len(p["images"]) == 1
+
+
+def test_buyer_confirms_before_publication(env):
+    """Покупатель подтвердил заказ раньше, чем вышел пост: пост всё равно публикуем,
+    ссылку шлём без «Подтвердить лот можете…», карточка остаётся рабочей."""
+    env.pay("EARLY001", "Пост 24ч")
+    env.run(env.orx.handle_order_confirmed(NS(id="EARLY001", chat_id=777, buyer_username="Vasya")))
+    from modules.ad_card import keyboard
+    kb = keyboard(env.ad.get("EARLY001"))
+    assert kb and any(b.callback_data == "ap:manual:EARLY001" for row in kb.inline_keyboard for b in row)
+    env.buyer("Текст рекламы, достаточно длинный, чтобы быть постом"); env.buyer("готово"); env.buyer("да")
+    assert env.bot.channel_posts()
+    last = fp_texts(env)[-1]
+    assert last.startswith("https://t.me/") and "Подтвердить" not in last
+    assert env.ad.get("EARLY001")["status"] == "confirmed"

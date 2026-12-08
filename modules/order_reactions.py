@@ -33,12 +33,13 @@ async def _handle_order_confirmed(order) -> None:
         return
     # Один раз на заказ: подтверждение ловим двумя путями (смена статуса заказа
     # и системное сообщение в чате) — ответить нужно только один раз
-    if not await _first_time("confirmed", str(getattr(order, "id", "") or "")):
-        return
-    # chat_id у заказа — «users-<id>-<id>»; находим настоящий ID чата
+    # chat_id у заказа — «users-<id>-<id>»; находим настоящий ID чата (до отметки «ответил»:
+    # не нашли чат сейчас — запасной путь через системное сообщение ещё сможет ответить)
     chat_id = await accounts_manager.client_for(order).order_chat_id_async(order)
     if not chat_id:
         logger.warning(f"order_confirm_reply: нет чата для заказа #{getattr(order, 'id', '?')}")
+        return
+    if not await _first_time("confirmed", str(getattr(order, "id", "") or "")):
         return
 
     buyer      = getattr(order, "buyer_username", "") or ""
@@ -64,6 +65,9 @@ async def _handle_order_confirmed(order) -> None:
         ok = await send_with_vars(cfg_confirm.text, client.send_message, chat_id, **sub_kw)
         logger.info(f"order_confirm_reply → заказ {order_id}, покупатель {buyer}: "
                     f"{'ok' if ok else 'НЕ отправлено'}")
+        if not ok:
+            await _unmark("confirmed", order_id)   # FunPay не принял — второй путь (системное сообщение) повторит
+            return
 
     # Заказ рекламы закрыт — больше не ждём ссылку на пост
     try:
@@ -140,6 +144,14 @@ async def _first_time(kind: str, order_id: str) -> bool:
         done[key] = _time.time()
         _save_paid_done(done)
         return True
+
+
+async def _unmark(kind: str, order_id: str) -> None:
+    key = order_id if kind == "paid" else f"{kind}:{order_id}"
+    async with _paid_lock:
+        done = _load_paid_done()
+        if done.pop(key, None) is not None:
+            _save_paid_done(done)
 
 
 @event_bus.on(Event.NEW_MESSAGE)
@@ -227,10 +239,6 @@ async def handle_order_paid(order) -> None:
         order_id = str(getattr(order, "id", "") or "")
         if not order_id:
             return
-        # Один ответ на заказ — даже если событие пришло дважды или бот перезапускался
-        if not await _first_time("paid", order_id):
-            return
-
         buyer = getattr(order, "buyer_username", "") or ""
         bl = config_manager.settings.blacklist
         if bl.enabled and buyer in bl.nicknames:
@@ -241,6 +249,9 @@ async def handle_order_paid(order) -> None:
         chat_id = await client.order_chat_id_async(order)
         if not chat_id:
             return
+        # Один ответ на заказ — даже если событие пришло дважды или бот перезапускался
+        if not await _first_time("paid", order_id):
+            return
         await asyncio.sleep(max(0, cfg.delay_sec))
         ok = await send_with_vars(
             cfg.text, client.send_message, chat_id,
@@ -250,5 +261,7 @@ async def handle_order_paid(order) -> None:
             account=client.account,
         )
         logger.info(f"paid_reply → заказ {order_id}, {buyer}: {'ok' if ok else 'НЕ отправлено'}")
+        if not ok:
+            await _unmark("paid", order_id)
     except Exception as e:
         logger.exception(f"paid_reply: {e}")

@@ -57,12 +57,14 @@ MANUAL = "manual"          # вы публикуете сами и присыл�
 PAUSED = "paused"          # покупатель просит отменить заказ — ничего не публикуем, пока вы не решите
 CANCELLED = "cancelled"    # возврат денег — публикации не будет
 ACTIVE_BUYER_STAGES = (COLLECT, CONFIRM)
+NEVER_PUBLISH = (PENDING, PAUSED, CANCELLED, MANUAL, PUBLISHING, PUBLISHED)
+AUTO_PUBLISH_STAGES = (READY, QUEUED, APPROVAL, FAILED)   # покупатель уже сказал «да»
 
 MAX_IMAGES = 10
 MAX_TEXT = 4096
 MAX_CAPTION = 1024
 RETRY_FAILED_SEC = 600
-MAX_AUTO_RETRIES = 3
+MAX_AUTO_RETRIES = 6           # 6 попыток раз в 10 минут — переживаем недолгий сбой Telegram
 
 _DONE = {"готово", "готов", "готова", "все", "всё", "это все", "это всё", "done", "конец", "отправил",
          "отправила", "всё отправил", "все отправил", "всё отправила", "все отправила", "го", "finish"}
@@ -334,6 +336,13 @@ def notification_policy(message) -> Tuple[bool, Optional[str]]:
         return True, None
     e = sorted(items, key=lambda x: x.get("ts", 0))[0]
     text = getattr(message, "text", "") or ""
+    st = _post(e).get("stage")
+    if st not in ("pending", "collect", "confirm"):
+        # Бот не собирает пост (очередь, проверка, отмена, сбой) — всё, что покупатель пишет по делу, нужно вам
+        if text and (_is_ack(text) or soft_yes(text) or is_buyer_command(text, chat_id)
+                     or _is(_RESET, text) or (looks_like_question(text) and faq_answer(e, text))):
+            return False, None
+        return True, f"💬 Сообщение по заказу рекламы #{e['order_id']}"
     if text and looks_like_question(text) and not is_buyer_command(text, chat_id):
         if faq_answer(e, text):
             return False, None          # бот ответил сам
@@ -694,6 +703,14 @@ async def on_new_message(message) -> None:
             return
         if is_system_text(text):
             return
+        if not (getattr(message, "id", 0) or 0) and (order_for_commands(chat_id) or _maybe_ad_chat(message)):
+            # «Запасной режим» FunPay: текст взят из превью списка чатов — длинный пост там обрезан,
+            # а фото выглядит словом «Изображение». Дочитываем настоящие сообщения из истории чата.
+            real = await _real_messages(client, chat_id)
+            if real is not None:
+                for m in real:
+                    await on_new_message(m)
+                return
         # Слова-команды покупателя: «помощь», «статус», «ссылка», «отменить заказ»… (по любому его заказу)
         ce = order_for_commands(chat_id)
         if ce and text and not getattr(message, "image_link", None) and _cmd(text):
@@ -722,11 +739,48 @@ async def on_new_message(message) -> None:
         logger.exception(f"ad_autopost.on_new_message: {ex}")
 
 
+def _maybe_ad_chat(message) -> bool:
+    """Есть заказ рекламы, где ID чата ещё не определился («users-…») — сообщение может быть к нему."""
+    name = (getattr(message, "author", "") or getattr(message, "chat_name", "") or "").strip().lower()
+    if not name:
+        return False
+    with ad._lock:
+        return any((x.get("buyer") or "").lower() == name and _post(x).get("stage") in ACTIVE_BUYER_STAGES
+                   for x in ad._load().values())
+
+
+async def _real_messages(client, chat_id) -> Optional[list]:
+    """Последние сообщения покупателя (после последнего сообщения продавца/бота) — с настоящими ID.
+    None — историю получить не удалось (обработаем то, что есть)."""
+    if client.account is None:
+        return None
+    try:
+        hist = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: client.account.get_chat_history(chat_id))
+    except Exception as ex:
+        logger.debug(f"ad_autopost: история чата {chat_id}: {ex}")
+        return None
+    msgs = sorted([m for m in (hist or []) if getattr(m, "id", 0)], key=lambda m: m.id)
+    if not msgs:
+        return None
+    own = client.own_id
+    tail = []
+    for m in reversed(msgs):
+        if getattr(m, "author_id", None) in (own, 0):
+            break
+        tail.insert(0, m)
+    for m in tail[-20:]:
+        if not getattr(m, "chat_id", None):
+            m.chat_id = chat_id
+        m._palto_acc = getattr(client, "index", 0)
+    return tail[-20:]
+
+
 def _buyer_status(e: dict) -> str:
     """Где сейчас заказ — человеческими словами для покупателя."""
     p = e.get("post")
     if not p:   # ручной режим
-        if e.get("status") == ad.SENT:
+        if e.get("status") == ad.SENT or e.get("sent_ts"):
             return f"Ваш пост опубликован ✅ {e.get('link', '')}"
         return "Продавец готовит публикацию — пришлю ссылку, как только пост выйдет 🙂"
     p = _post(e)
@@ -784,7 +838,7 @@ async def _buyer_command(e: dict, message, text: str) -> bool:
         return True
     if _is(_CMD_LINK, text):
         seen()
-        link = (p or {}).get("link") or (e.get("link") if e.get("status") == ad.SENT else "")
+        link = (p or {}).get("link") or (e.get("link") if (e.get("status") == ad.SENT or e.get("sent_ts")) else "")
         await ad._send_to_buyer(e, f"Ссылка на ваш пост: {link}" if link else
                                 "Пост ещё не опубликован — пришлю ссылку сразу после публикации 🙂")
         return True
@@ -793,8 +847,9 @@ async def _buyer_command(e: dict, message, text: str) -> bool:
         if p is not None and st in IN_FLIGHT + (MANUAL,):
             p.update(prev_stage=st, stage=PAUSED, stage_ts=time.time())
             _save_post(oid, p)
-        await ad._send_to_buyer(e, "Передал продавцу вашу просьбу об отмене — он ответит здесь в ближайшее время. "
-                                   "Публикацию пока приостановил 🙏")
+        paused = p is not None and p.get("stage") == PAUSED
+        await ad._send_to_buyer(e, "Передал продавцу вашу просьбу об отмене — он ответит здесь в ближайшее время"
+                                   + (". Публикацию пока приостановил 🙏" if paused else " 🙏"))
         await _notify_admin(f"🚫 <b>Покупатель {html.escape(e.get('buyer') or '?')} просит отменить заказ #{oid}</b>\n"
                             f"🛒 {html.escape(e.get('lot') or '')}\n"
                             + ("Публикация приостановлена. Если отменяете — сделайте возврат на FunPay "
@@ -808,7 +863,7 @@ async def _buyer_command(e: dict, message, text: str) -> bool:
     if _is(_CMD_SHOW, text):
         seen()
         if post_text(p) or p["images"] or p.get("kind") == "repost":
-            await ad._send_to_buyer(e, _preview_text(e, p))
+            await ad._send_to_buyer(e, _preview_text(e, p), raw=True)
         else:
             await ad._send_to_buyer(e, "Пост пока пустой 🙂 Пришлите текст (и фото, если нужно), затем «готово».")
         return True
@@ -900,13 +955,23 @@ async def _handle_buyer(e: dict, message) -> None:
     # Пост уже в очереди / на проверке: можно только начать заново, остальное — обычная переписка
     if stage in (QUEUED, APPROVAL):
         if text and not image and _is(_RESET, text):
-            p.update(texts=[], images=[], stage=COLLECT, stage_ts=time.time(), acked=False, reminded=False)
+            p.update(texts=[], images=[], stage=COLLECT, stage_ts=time.time(), acked=False, reminded=False,
+                     locked_hint=False, kind="post")
             p.pop("publish_at", None)
+            p.pop("repost", None)
             _save_post(oid, p)
             await ad._send_to_buyer(e, "Хорошо, публикацию отменил 🙂 Пришлите новый текст поста (и фото, если "
                                        "нужно), затем напишите «готово».")
-        else:
+            return
+        _save_post(oid, p)
+        if (image or change_request(text) or len(text) > 60) and not p.get("locked_hint"):
+            # Хочет что-то поменять в посте, который уже ждёт публикации — подсказываем, как (один раз)
+            p["locked_hint"] = True
             _save_post(oid, p)
+            when = (f" — он выйдет {_fmt_ts(p['publish_at'])} по МСК" if stage == QUEUED and p.get("publish_at")
+                    else "")
+            await ad._send_to_buyer(e, f"Ваш пост уже готов к публикации{when}. Чтобы изменить его — напишите "
+                                       "«заново» и пришлите новый вариант 🙂 Сообщение передал продавцу.")
         return
 
     # «Я уже отправил выше» — берём текст из истории чата
@@ -1111,7 +1176,7 @@ async def _show_preview(e: dict, p: dict, updated: bool = False, prefilled: bool
         return
     p.update(stage=CONFIRM, stage_ts=time.time(), reminded=False)
     _save_post(e["order_id"], p)
-    await ad._send_to_buyer(e, _preview_text(e, p, updated, prefilled or bool(p.get("prefilled"))))
+    await ad._send_to_buyer(e, _preview_text(e, p, updated, prefilled or bool(p.get("prefilled"))), raw=True)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1180,7 +1245,11 @@ async def request_publish(order_id: str, approved: bool = False, now: bool = Fal
             if not e:
                 return
             p = _post(e)
-            if p.get("stage") in (PUBLISHING, PUBLISHED):
+            st = p.get("stage")
+            # 🔐 Публикуем только то, что покупатель подтвердил (или вы нажали «Опубликовать сейчас»):
+            # отмена, возврат, ручной режим, уже опубликованный пост — никогда.
+            if st in NEVER_PUBLISH or (not now and st not in AUTO_PUBLISH_STAGES):
+                logger.info(f"ad_autopost: заказ #{order_id} — публикация не запущена (этап {st})")
                 return
             if not (post_text(p) or p["images"] or p.get("kind") == "repost"):
                 return
@@ -1255,14 +1324,17 @@ async def _send_post(text: str, images: List[Tuple[str, bytes]], buttons=None) -
             m1 = await bot.send_photo(ch, files[0], **plain)
             m2 = await bot.send_message(ch, text, **plain)
             return [m1.message_id, m2.message_id]
-    plain.pop("reply_markup", None)    # у альбома в Telegram кнопок быть не может
-    caption_fits = len(text) <= MAX_CAPTION
+    markup = plain.pop("reply_markup", None)    # у альбома в Telegram кнопок быть не может —
+    caption_fits = len(text) <= MAX_CAPTION and markup is None   # текст с кнопками идёт следом за альбомом
     media = [InputMediaPhoto(media=f, caption=(text or None) if (i == 0 and caption_fits) else None, parse_mode=None)
              for i, f in enumerate(files)]
     msgs = await bot.send_media_group(ch, media)
     ids = [m.message_id for m in msgs]
     if text and not caption_fits:
-        m = await bot.send_message(ch, text, **plain)
+        m = await bot.send_message(ch, text, reply_markup=markup, **plain)
+        ids.append(m.message_id)
+    elif markup is not None:
+        m = await bot.send_message(ch, "👇", reply_markup=markup, **plain)
         ids.append(m.message_id)
     return ids
 
@@ -1317,16 +1389,14 @@ async def _do_publish(order_id: str) -> None:
     if not ids:
         await _fail(order_id, last_err or "Telegram не принял пост")
         return
-    notes = []
-    if split_buttons(post_text(p))[1] and len(images) > 1:
-        notes.append("⚠️ К альбому Telegram не даёт добавить кнопки — кнопки не добавлены")
-    await _after_published(order_id, ids, lost, notes)
+    await _after_published(order_id, ids, lost)
 
 
 async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: Optional[List[str]] = None) -> None:
     """Пост в канале: закреп, удаление по сроку, топ, ссылка покупателю, карточка вам."""
     e = ad.get(order_id)
     p = _post(e)
+    was = p.get("stage")
     now = time.time()
     d = _duration(e)
     link = link_for(ids[0])
@@ -1347,6 +1417,12 @@ async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: 
             pin_note = f"\n⚠️ Не смог закрепить ({type(ex).__name__}) — закрепите вручную"
     _save_post(order_id, p)
     logger.info(f"📣 Пост по заказу #{order_id} опубликован: {link}")
+    if was in (CANCELLED, PAUSED):
+        # Пока шла публикация, пришёл возврат / просьба об отмене — ссылку покупателю не шлём, решаете вы
+        await _notify_admin(f"⚠️ Пост по заказу #{order_id} вышел, но покупатель "
+                            f"{'получил возврат' if was == CANCELLED else 'просит отменить заказ'}: {html.escape(link)}\n"
+                            "Удалить пост?", _kb_post(order_id))
+        return
 
     status, info = await ad.attach_link(order_id, link)
     warn = list(notes or [])
@@ -1419,6 +1495,9 @@ async def _fail(order_id: str, reason: str) -> None:
     if not e:
         return
     p = _post(e)
+    if p.get("stage") in (CANCELLED, PAUSED):
+        logger.info(f"ad_autopost: пост #{order_id} не опубликован ({reason}), заказ уже {p.get('stage')}")
+        return
     p.update(stage=FAILED, fail_reason=reason, stage_ts=time.time(), retries=int(p.get("retries", 0)) + 1)
     _save_post(order_id, p)
     logger.error(f"ad_autopost: пост #{order_id} не опубликован: {reason}")
@@ -1585,12 +1664,21 @@ async def _tick() -> None:
             elif st == READY and now - p.get("stage_ts", now) > 60:
                 _spawn(request_publish(oid))
             elif st == FAILED and p.get("retries", 0) < MAX_AUTO_RETRIES and now - p.get("stage_ts", now) > RETRY_FAILED_SEC:
-                p.update(stage=PUBLISHING, stage_ts=now)
-                _save_post(oid, p)
-                _spawn(_do_publish(oid))
+                _spawn(request_publish(oid, approved=True))      # под замком заказа — без двойной публикации
             elif st == PUBLISHING and now - p.get("stage_ts", now) > 600:
-                p.update(stage=FAILED, stage_ts=now, fail_reason="публикация зависла (перезапуск бота?)")
-                _save_post(oid, p)
+                # Бот перезапустился посреди публикации: пост мог успеть выйти — сам не повторяем
+                # (иначе в канале будет два одинаковых поста), решаете вы.
+                async with _locks[oid]:
+                    cur = ad.get(oid)
+                    pc = _post(cur) if cur else {}
+                    if pc.get("stage") != PUBLISHING or now - pc.get("stage_ts", now) <= 600:
+                        continue
+                    pc.update(stage=FAILED, stage_ts=now, retries=MAX_AUTO_RETRIES,
+                              fail_reason="публикация прервалась (перезапуск бота)")
+                    _save_post(oid, pc)
+                await _notify_admin(f"⚠️ <b>Публикация по заказу #{oid} прервалась</b> (бот перезапускался).\n"
+                                    "Проверьте канал: если поста нет — нажмите «🔁 Повторить»; если пост вышел — "
+                                    "«✍️ Опубликую сам» и пришлите мне ссылку на него.", _kb_failed(oid))
             elif st == PUBLISHED:
                 if p.get("unpin_at") and p["unpin_at"] <= now and p.get("pinned"):
                     ok, err = await set_pin(oid, False)

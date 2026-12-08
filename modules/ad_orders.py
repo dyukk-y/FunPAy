@@ -159,6 +159,10 @@ def compose(e: dict, link: str) -> str:
         until, duration = "сейчас или после окончания размещения", "срок размещения"
     else:
         where, until, duration = d.where, ad_duration.until_phrase(d), ad_duration.human(d.hours, d.unit)
+    if e.get("status") == CONFIRMED:
+        # Покупатель уже подтвердил заказ — строку «Подтвердить лот можете…» не шлём
+        kept = [ln for ln in text.split("\n") if "{until}" not in ln and "подтверд" not in ln.lower()]
+        text = "\n".join(kept).strip() or "{link} — реклама {where}."
     for k, v in (("{link}", link), ("{where}", where), ("{until}", until), ("{duration}", duration)):
         text = text.replace(k, v)
     return text
@@ -308,7 +312,8 @@ async def attach_link(order_id: str, link: str) -> Tuple[str, str]:
     if not ok:
         update(order_id, link=link)
         return "error", "FunPay не принял сообщение — попробуйте ещё раз через минуту"
-    update(order_id, link=link, status=SENT, sent_ts=time.time())
+    update(order_id, link=link, sent_ts=time.time(),
+           status=CONFIRMED if e.get("status") == CONFIRMED else SENT)   # подтверждённый остаётся подтверждённым
     try:
         from modules.sales_brain import note_manual  # это ваш ответ, не автоответ
         note_manual(e.get("acc", 0), e.get("chat_id"), text)
@@ -334,13 +339,18 @@ async def set_duration(order_id: str, hours: int, unit: str = "") -> Tuple[str, 
     return "ok", ""
 
 
-async def _send_to_buyer(e: dict, text: str) -> bool:
+async def _send_to_buyer(e: dict, text: str, raw: bool = False) -> bool:
+    """raw=True — текст как есть, без подстановки переменных: в нём текст покупателя
+    (иначе «$sleep=…» / «$photo=…» из его поста выполнились бы как команды)."""
     from core.funpay_client import accounts_manager
     from utils.variables import send_with_vars
     client = accounts_manager.get(e.get("acc", 0)) or accounts_manager.active()
     if client.account is None or not e.get("chat_id"):
         return False
     try:
+        if raw:
+            return bool(await asyncio.get_running_loop().run_in_executor(
+                None, client.send_message, e["chat_id"], text))
         return bool(await send_with_vars(text, client.send_message, e["chat_id"], account=client.account,
                                          username=e.get("buyer", ""), chat_name=e.get("buyer", ""),
                                          order_id=e.get("order_id", ""), order_desc=e.get("lot", "")))

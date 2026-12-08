@@ -166,12 +166,15 @@ def keyboard(e: dict):
     p = e.get("post")
     st = p.get("stage") if p else None
     chat = [B(text="💬 Написать покупателю", callback_data=f"qr:reply:{e.get('chat_id')}@{e.get('acc', 0)}")]
-    if e.get("confirmed_ts") or st == ap.CANCELLED:
+    sent = e.get("status") == "sent" or bool(e.get("sent_ts"))
+    # Заказ закрыт: возврат, или подтверждён и пост уже отдан (подтвердил раньше публикации — доводим пост)
+    owed = (p is None and not sent) or (p is not None and st in ap.IN_FLIGHT + (ap.MANUAL, ap.PAUSED, ap.PUBLISHING))
+    if st == ap.CANCELLED or (e.get("confirmed_ts") and not owed):
         if st == ap.PUBLISHED and not p.get("deleted"):
             rows.append([B(text="🗑 Удалить пост", callback_data=f"ap:del:{oid}")])
         return M(inline_keyboard=rows) if rows else None
     if p is None or st == ap.MANUAL:
-        if e.get("status") != "sent":
+        if not sent:
             rows.append([B(text="🔗 Прислать ссылку", callback_data=f"ad:link:{oid}")] + chat)
         return M(inline_keyboard=rows) if rows else None
     if st == ap.PUBLISHED:

@@ -41,7 +41,18 @@ async def ap_go(c: types.CallbackQuery) -> None:
     if not e:
         await c.answer("Заказ не найден", show_alert=True); return
     p = ap._post(e)
-    if not (ap.post_text(p) or p["images"]):
+    st = p.get("stage")
+    refuse = {
+        ap.CANCELLED: "По заказу сделан возврат — публиковать нельзя",
+        ap.PAUSED: "Покупатель просил отменить заказ — если продолжаете, нажмите «▶️ Продолжить»",
+        ap.PUBLISHED: "Пост уже опубликован",
+        ap.PUBLISHING: "Пост уже публикуется",
+        ap.MANUAL: "Этот пост публикуете вы — пришлите мне ссылку на него",
+        ap.PENDING: "Покупатель ещё не прислал пост для этого заказа",
+    }.get(st)
+    if refuse:
+        await c.answer(refuse, show_alert=True); return
+    if not (ap.post_text(p) or p["images"] or p.get("kind") == "repost"):
         await c.answer("Покупатель ещё не прислал текст поста — публиковать нечего", show_alert=True); return
     await c.answer("Публикую…")
     await _strip_kb(c)
