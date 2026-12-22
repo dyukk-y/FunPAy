@@ -1100,3 +1100,32 @@ def test_photo_downloaded_via_order_account(env, monkeypatch):
     env.buyer("Текст"); env.buyer(image="https://sfunpay.com/s/chat/a.jpg"); env.buyer("готово"); env.buyer("да")
     assert env.bot.channel_posts()[0][0] == "send_photo"
     assert "order" in used and "active" not in used
+
+
+
+# ─── Этап 2: очередь действий в сценарии заказа ─────────────────────────────
+
+def test_link_reaches_buyer_after_funpay_outage_exactly_once(env, monkeypatch):
+    """FunPay не принял ссылку на пост — она в очереди и уходит сама, ровно один раз; вас не дёргаем."""
+    from core import actions
+    real = actions._executors["fp_msg"]
+    down = {"n": 0}
+
+    async def flaky(pl):
+        if down["n"]:
+            down["n"] -= 1
+            raise actions.Retry("FunPay недоступен")
+        return await real(pl)
+    monkeypatch.setitem(actions._executors, "fp_msg", flaky)
+    env.pay("OUTG0001", "Пост 24ч")
+    env.buyer("Текст рекламы, достаточно длинный, чтобы быть постом"); env.buyer("готово")
+    down["n"] = 1
+    env.buyer("да")
+    assert len(env.bot.channel_posts()) == 1
+    assert not any("t.me/" in t for t in fp_texts(env))           # ссылка пока не ушла
+    assert not any("не удалось" in a.lower() for a in env.admin)   # и вас не просят слать вручную
+    env.clock["t"] += 31
+    env.run(actions.process_due())
+    env.run(actions.process_due())
+    env.run(env.ad.attach_link("OUTG0001", env.ad.get("OUTG0001")["link"]))   # повторная попытка — без дубля
+    assert sum("t.me/" in t for t in fp_texts(env)) == 1

@@ -56,6 +56,9 @@ async def _report(target: types.Message, order_id: str, res: tuple) -> None:
     if status == "sent":
         await target.answer(f"✅ Отправил {who}:\n<code>{html.escape(info)}</code>\n\n"
                             "Когда покупатель подтвердит заказ — поблагодарю и попрошу отзыв.")
+    elif status == "queued":
+        await target.answer(f"🕒 FunPay сейчас не принимает сообщения — ссылка в очереди, отправлю {who} сам, "
+                            f"как только FunPay ответит:\n<code>{html.escape(info)}</code>")
     elif status == "need_duration":
         await target.answer(f"⏱ Ссылку принял. Не нашёл в лоте срок размещения — выберите, и я сразу отправлю {who}:",
                             reply_markup=_dur_kb(order_id))

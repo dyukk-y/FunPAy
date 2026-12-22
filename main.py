@@ -554,6 +554,8 @@ def _main_safe() -> None:
                 from utils import tg_backup
                 _bg = [asyncio.create_task(branding.apply(bot)), asyncio.create_task(_ap.check_channel_on_start()),
                        asyncio.create_task(tg_backup.start())]
+                from core import actions as _actions
+                _actions.start()   # очередь исходящих действий: повторы того, что не ушло (и после перезапуска)
             except Exception as e:
                 logger.debug(f"branding/channel: {e}")
             # Если прошлый запуск закончился сбоем — сообщаем админам причину

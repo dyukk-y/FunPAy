@@ -993,7 +993,7 @@ class FunPayClient:
         import re as _re
         return _re.sub(r"\s+", " ", (t or "").replace("\u2061", "").replace("\u2064", "")).strip()
 
-    def _delivered_per_history(self, cid, text: str, tail: int = 6) -> Optional[bool]:
+    def _delivered_per_history(self, cid, text: str, tail: int = 6, pauses=(2, 5, 10)) -> Optional[bool]:
         """
         Есть ли это сообщение (от нас) среди последних сообщений чата.
         True — есть, False — нет, None — историю получить не удалось.
@@ -1001,8 +1001,9 @@ class FunPayClient:
         import time as _t
         want = self._norm_text(text)
         own = getattr(self.account, "id", None)
-        for pause in (2, 5, 10):
-            _t.sleep(pause)
+        for pause in pauses:
+            if pause:
+                _t.sleep(pause)
             try:
                 hist = self.account.get_chats_histories({cid: None})
                 msgs = hist.get(cid)

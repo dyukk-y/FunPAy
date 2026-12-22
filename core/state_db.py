@@ -61,6 +61,56 @@ CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- Состояние каждого заказа по автомату (modules/ad_fsm.py) и его ближайший таймер
+CREATE TABLE IF NOT EXISTS orders (
+    order_id     TEXT PRIMARY KEY,
+    acc          INTEGER NOT NULL DEFAULT 0,
+    kind         TEXT NOT NULL DEFAULT 'ad',
+    state        TEXT NOT NULL,
+    state_ts     REAL NOT NULL,
+    timer_at     REAL,
+    timer_action TEXT,
+    chat_id      TEXT,
+    buyer        TEXT,
+    updated      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS orders_timer ON orders (timer_at);
+-- Входящие события и переходы автомата (журнал)
+CREATE TABLE IF NOT EXISTS events (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts       REAL NOT NULL,
+    order_id TEXT,
+    kind     TEXT NOT NULL,
+    data     TEXT
+);
+CREATE INDEX IF NOT EXISTS events_order ON events (order_id);
+-- Исходящие действия (core/actions.py): одно действие — один ключ, выполняется ровно один раз
+CREATE TABLE IF NOT EXISTS actions (
+    key      TEXT PRIMARY KEY,
+    seq      INTEGER NOT NULL,
+    order_id TEXT,
+    chat     TEXT,
+    kind     TEXT NOT NULL,
+    payload  TEXT NOT NULL,
+    status   TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at  REAL NOT NULL DEFAULT 0,
+    result   TEXT,
+    error    TEXT,
+    created  REAL NOT NULL,
+    updated  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS actions_due ON actions (status, next_at);
+CREATE INDEX IF NOT EXISTS actions_chat ON actions (chat, seq);
+-- Журнал решений бота (что решил сам и почему)
+CREATE TABLE IF NOT EXISTS decisions (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts       REAL NOT NULL,
+    order_id TEXT,
+    kind     TEXT NOT NULL,
+    mode     TEXT NOT NULL,
+    detail   TEXT
+);
 """
 
 

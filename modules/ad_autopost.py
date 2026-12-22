@@ -467,7 +467,7 @@ async def begin(order_id: str) -> None:
                 p["stage"] = PENDING
                 _save_post(order_id, p)
                 await ad._send_to_buyer(e, "Спасибо за покупку! 🙌 Сначала опубликуем ваш предыдущий пост, "
-                                           "затем я напишу, что прислать для этого заказа.")
+                                           "затем я напишу, что прислать для этого заказа.", key=f"{order_id}:wait")
                 return
             p["stage"] = COLLECT
             _save_post(order_id, p)
@@ -479,7 +479,8 @@ async def begin(order_id: str) -> None:
             if found and (found[0] or found[1]) and p.get("stage") == COLLECT and not (post_text(p) or p["images"]):
                 p.update(texts=found[0], images=found[1], prefilled=True)
                 _save_post(order_id, p)
-                await ad._send_to_buyer(e, "Спасибо за покупку! 🙌 Вижу, вы уже прислали текст поста выше.")
+                await ad._send_to_buyer(e, "Спасибо за покупку! 🙌 Вижу, вы уже прислали текст поста выше.",
+                                     key=f"{order_id}:begin")
                 await _show_preview(e, p, prefilled=True)
                 logger.info(f"ad_autopost: заказ #{order_id} — нашёл пост в чате до оплаты, жду «да»")
                 return
@@ -492,7 +493,7 @@ async def begin(order_id: str) -> None:
                           "Когда всё отправите, напишите «готово».")
             else:
                 prompt = cfg().prompt
-            await ad._send_to_buyer(e, prompt)
+            await ad._send_to_buyer(e, prompt, key=f"{order_id}:begin")
             logger.info(f"ad_autopost: заказ #{order_id} — жду пост от покупателя в чате")
     except Exception as ex:
         logger.exception(f"ad_autopost.begin: {ex}")
