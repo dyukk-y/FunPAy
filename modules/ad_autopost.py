@@ -65,6 +65,8 @@ MAX_TEXT = 4096
 MAX_CAPTION = 1024
 RETRY_FAILED_SEC = 600
 MAX_AUTO_RETRIES = 6           # 6 попыток раз в 10 минут — переживаем недолгий сбой Telegram
+PHOTO_ROUNDS = 3               # столько раз пробуем скачать фото (раз в 10 минут), потом просим прислать заново
+CLEANUP_GIVE_UP_SEC = 72 * 3600   # удаление/открепление по сроку повторяем до 72 ч
 
 _DONE = {"готово", "готов", "готова", "все", "всё", "это все", "это всё", "done", "конец", "отправил",
          "отправила", "всё отправил", "все отправил", "всё отправила", "все отправила", "го", "finish"}
@@ -1393,24 +1395,55 @@ async def request_publish(order_id: str, approved: bool = False, now: bool = Fal
         logger.exception(f"ad_autopost.request_publish: {ex}")
 
 
-async def _download(url: str) -> Optional[bytes]:
+def _client_for_acc(acc=None):
+    """Клиент аккаунта заказа (мультиаккаунт): фото и сообщения — через тот аккаунт, где был заказ."""
     from core.funpay_client import accounts_manager
-    client = accounts_manager.active()
+    if acc is not None:
+        cl = accounts_manager.get(acc)
+        if cl is not None and getattr(cl, "account", None) is not None:
+            return cl
+    return accounts_manager.active()
 
-    def get() -> Optional[bytes]:
+
+def _retry_pause(attempt: int) -> float:
+    """Пауза перед повтором скачивания (тесты подменяют на 0)."""
+    return (1, 3, 6)[min(attempt, 2)]
+
+
+async def _download_once(url: str, acc=None) -> Tuple[Optional[bytes], bool]:
+    """→ (данные, ошибка_окончательная). Окончательная — фото больше нет на FunPay (404/410) или оно огромное."""
+    client = _client_for_acc(acc)
+
+    def get() -> Tuple[Optional[bytes], bool]:
         import requests
         sess = getattr(client.account, "session", None) or requests
         proxies = getattr(client.account, "proxy", None) or None
         r = sess.get(url, timeout=25, proxies=proxies)
-        if r.status_code != 200 or len(r.content) > 10 * 1024 * 1024 or len(r.content) < 100:
-            return None
-        return r.content
+        if r.status_code in (404, 410):
+            return None, True
+        if r.status_code != 200 or len(r.content) < 100:
+            return None, False
+        if len(r.content) > 10 * 1024 * 1024:
+            return None, True
+        return r.content, False
 
     try:
         return await asyncio.get_running_loop().run_in_executor(None, get)
     except Exception as ex:
-        logger.warning(f"ad_autopost: не скачал фото {url}: {ex}")
-        return None
+        logger.warning(f"ad_autopost: не скачал фото {url}: {type(ex).__name__}: {str(ex)[:120]}")
+        return None, False
+
+
+async def _download(url: str, acc=None, attempts: int = 3) -> Tuple[Optional[bytes], bool]:
+    """Скачивает фото из чата FunPay с повторами. → (данные, ошибка_окончательная)."""
+    permanent = False
+    for attempt in range(attempts):
+        if attempt:
+            await asyncio.sleep(_retry_pause(attempt - 1))
+        data, permanent = await _download_once(url, acc)
+        if data or permanent:
+            return data, permanent
+    return None, permanent
 
 
 async def _send_post(text: str, images: List[Tuple[str, bytes]], buttons=None) -> List[int]:
@@ -1478,17 +1511,19 @@ async def _do_publish(order_id: str) -> None:
     if p.get("kind") == "repost":
         await _publish_repost(order_id)
         return
-    images, lost = [], 0
+    images, failed, permanent = [], [], False
     for url in p["images"]:
-        data = await _download(url)
+        data, perm = await _download(url, e.get("acc"))
         if data:
             images.append((url, data))
         else:
-            lost += 1
-    text = _final_text(p)
-    if not text and not images:
-        await _fail(order_id, "не удалось скачать фото из чата FunPay, а текста нет")
+            failed.append(url)
+            permanent = permanent or perm
+    if failed:
+        # 🔐 Покупатель оплатил пост С ФОТО — без фото не публикуем
+        await _photo_problem(order_id, failed, permanent)
         return
+    text = _final_text(p)
     from aiogram.exceptions import TelegramRetryAfter
     ids, last_err = None, ""
     for attempt in range(3):
@@ -1505,7 +1540,42 @@ async def _do_publish(order_id: str) -> None:
     if not ids:
         await _fail(order_id, last_err or "Telegram не принял пост")
         return
-    await _after_published(order_id, ids, lost)
+    await _after_published(order_id, ids)
+
+
+async def _photo_problem(order_id: str, failed: List[str], permanent: bool) -> None:
+    """Фото не скачалось: повторим через 10 минут; не вышло PHOTO_ROUNDS раз (или фото удалено) —
+    просим покупателя прислать фото заново. Текст поста сохраняется."""
+    async with _locks[order_id]:
+        e = ad.get(order_id)
+        if not e:
+            return
+        p = _post(e)
+        if p.get("stage") in (CANCELLED, PAUSED, PUBLISHED, MANUAL):
+            return
+        now = time.time()
+        rounds = int(p.get("photo_fail", 0)) + 1
+        ask = permanent or rounds >= PHOTO_ROUNDS
+        if ask:
+            p["images"] = [u for u in p.get("images", []) if u not in failed]
+            p.update(stage=COLLECT, stage_ts=now, last_content_ts=now, reminded=True, photo_fail=0)
+            p.pop("approved_ts", None)
+        else:
+            p.update(stage=FAILED, stage_ts=now, photo_fail=rounds,
+                     fail_reason=f"не скачалось фото из чата FunPay ({len(failed)} шт.) — повторю")
+        tell_delay = not ask and not p.get("buyer_told_delay")
+        if tell_delay:
+            p["buyer_told_delay"] = True
+        _save_post(order_id, p)
+    logger.warning(f"ad_autopost: #{order_id} — не скачалось фото ({len(failed)} шт.), "
+                   f"{'прошу прислать заново' if ask else f'повтор {rounds}/{PHOTO_ROUNDS} через 10 минут'}")
+    if ask:
+        await ad._send_to_buyer(e, "Не получилось загрузить фото из чата FunPay 😔 Пришлите, пожалуйста, фото ещё "
+                                   "раз — без него пост не публикую. Текст я сохранил; когда всё отправите — "
+                                   "напишите «готово».")
+    elif tell_delay:
+        await ad._send_to_buyer(e, "Публикация немного задерживается — опубликую в ближайшее время и сразу "
+                                   "пришлю ссылку 🙏")
 
 
 async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: Optional[List[str]] = None) -> None:
@@ -1516,7 +1586,7 @@ async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: 
     now = time.time()
     d = _duration(e)
     link = link_for(ids[0])
-    p.update(stage=PUBLISHED, message_ids=ids, link=link, published_ts=now, stage_ts=now, retries=0,
+    p.update(stage=PUBLISHED, message_ids=ids, link=link, published_ts=now, stage_ts=now, retries=0, photo_fail=0,
              top_until=now + (d.top_hours * 3600 if d and d.top_hours else 0))
     if d and not d.forever and d.hours > 0 and cfg().delete_after_expiry:
         p["delete_at"] = now + d.hours * 3600
@@ -1558,17 +1628,67 @@ async def _publish_repost(order_id: str) -> None:
     e = ad.get(order_id)
     p = _post(e)
     rp = p["repost"]
-    try:
-        m = await _bot().forward_message(cfg().channel_id, from_chat_id=rp["chat"], message_id=int(rp["id"]))
-    except Exception as ex:
-        p = _post(ad.get(order_id) or e)
-        p["retries"] = MAX_AUTO_RETRIES          # повторять бессмысленно: канал закрытый / пересылка запрещена
-        _save_post(order_id, p)
-        await _fail(order_id, f"не получилось переслать {rp['link']} — канал закрытый, пересылка запрещена или "
-                              f"бот не видит этот пост ({type(ex).__name__}). Сделайте репост вручную и пришлите "
-                              "мне ссылку на него.")
+    from aiogram.exceptions import TelegramRetryAfter
+    m, last = None, None
+    for attempt in range(3):
+        try:
+            m = await _bot().forward_message(cfg().channel_id, from_chat_id=rp["chat"], message_id=int(rp["id"]))
+            break
+        except TelegramRetryAfter as ex:          # лимит Telegram — подождать и повторить
+            last = ex
+            await asyncio.sleep(min(int(getattr(ex, "retry_after", 5)) + 1, 60))
+        except Exception as ex:
+            last = ex
+            break
+    if m is None:
+        if last is not None and permanent_tg_error(last):
+            # Пересылка запрещена / канал закрытый / пост удалён — повторять бессмысленно:
+            # просим текст и фото и публикуем обычным постом
+            await _repost_to_regular(order_id, last)
+            return
+        # Сеть, лимиты, сбой Telegram — не окончательно: повторим через 10 минут
+        await _fail(order_id, f"не получилось переслать {rp['link']}: сбой связи с Telegram "
+                              f"({type(last).__name__ if last else '?'}) — повторю")
         return
     await _after_published(order_id, [m.message_id], lost=0)
+
+
+_PERMANENT_TG = ("bad request", "forbidden", "can't be forwarded", "not found", "forwards_restricted",
+                 "protected", "chat not found", "message_id_invalid", "have no rights", "not enough rights")
+
+
+def permanent_tg_error(ex: BaseException) -> bool:
+    """Ошибка Telegram окончательная (повтор не поможет) — в отличие от сети, лимитов и сбоев сервера."""
+    name = type(ex).__name__
+    if name in ("TelegramNetworkError", "TelegramServerError", "TelegramRetryAfter", "TimeoutError",
+                "ClientConnectorError", "ServerDisconnectedError", "ClientOSError"):
+        return False
+    if name in ("TelegramBadRequest", "TelegramForbiddenError", "TelegramNotFound", "TelegramUnauthorizedError"):
+        return True
+    text = str(ex).lower()
+    return any(k in text for k in _PERMANENT_TG)
+
+
+async def _repost_to_regular(order_id: str, why: BaseException) -> None:
+    async with _locks[order_id]:
+        e = ad.get(order_id)
+        if not e:
+            return
+        p = _post(e)
+        if p.get("stage") in (CANCELLED, PAUSED, PUBLISHED, MANUAL):
+            return
+        link = (p.get("repost") or {}).get("link", "")
+        p.pop("kind", None)
+        p.pop("repost", None)
+        p.pop("approved_ts", None)
+        now = time.time()
+        p.update(stage=COLLECT, stage_ts=now, last_content_ts=now, reminded=True, repost_failed=link)
+        _save_post(order_id, p)
+    logger.info(f"ad_autopost: #{order_id} — репост {link} невозможен ({type(why).__name__}: {str(why)[:100]}), "
+                "прошу текст и фото")
+    await ad._send_to_buyer(e, "Не получается переслать этот пост в наш канал — пересылка запрещена или канал "
+                               "закрытый 😔 Пришлите, пожалуйста, текст поста и фото сюда — опубликую обычным "
+                               "постом. Когда всё отправите — напишите «готово».")
 
 
 async def _story_to_admin(order_id: str) -> None:
@@ -1587,15 +1707,15 @@ async def _story_to_admin(order_id: str) -> None:
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
     await _notify_admin(card, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
         text="🔗 Прислать ссылку на историю", callback_data=f"ad:link:{order_id}")]]))
-    await _send_images_to_admins(p["images"])
+    await _send_images_to_admins(p["images"], e.get("acc"))
 
 
-async def _send_images_to_admins(urls: List[str]) -> None:
+async def _send_images_to_admins(urls: List[str], acc=None) -> None:
     from aiogram.types import BufferedInputFile
     from config.settings import config_manager as cm
     bot = _bot()
     for url in urls[:MAX_IMAGES]:
-        data = await _download(url)
+        data, _ = await _download(url, acc)
         for uid in cm.settings.telegram.admin_ids:
             try:
                 if data:
@@ -1652,26 +1772,75 @@ async def delete_post(order_id: str) -> Tuple[bool, str]:
     if not e:
         return False, "заказ не найден"
     p = _post(e)
-    ids = p.get("message_ids") or []
+    ids = p.get("undeleted") or p.get("message_ids") or []
     if not ids:
         return False, "пост ещё не опубликован"
     bot = _bot()
-    failed = 0
+    left, last_err = [], ""
     try:
         await bot.delete_messages(cfg().channel_id, ids)
     except Exception:
         for mid in ids:
             try:
                 await bot.delete_message(cfg().channel_id, mid)
-            except Exception:
-                failed += 1
-    if failed == len(ids):
-        return False, f"Telegram не дал удалить пост — удалите вручную: {p.get('link', '')}"
+            except Exception as ex:
+                if _already_gone(ex):
+                    continue                     # уже удалено (вами или Telegram) — это и нужно
+                left.append(mid)
+                last_err = f"{type(ex).__name__}: {str(ex)[:150]}"
+    p = _post(ad.get(order_id) or e)
+    if left:
+        p["undeleted"] = left                    # повтор удалит только оставшееся
+        _save_post(order_id, p)
+        return False, f"Telegram не дал удалить пост ({last_err}) — удалите вручную: {p.get('link', '')}"
     p.update(deleted=True, deleted_ts=time.time())
-    p.pop("delete_at", None)
-    p.pop("unpin_at", None)
+    for k in ("delete_at", "unpin_at", "undeleted", "delete_retry_at", "delete_tries", "unpin_retry_at", "unpin_tries"):
+        p.pop(k, None)
     _save_post(order_id, p)
     return True, ""
+
+
+def _already_gone(ex: BaseException) -> bool:
+    t = str(ex).lower()
+    return "message to delete not found" in t or "message not found" in t or "message_id_invalid" in t \
+        or "message to unpin not found" in t or "not pinned" in t
+
+
+def _rights_problem(err: str) -> bool:
+    t = (err or "").lower()
+    return any(k in t for k in ("not enough rights", "have no rights", "chat_admin_required", "need administrator",
+                                "forbidden", "can't be deleted"))
+
+
+async def _cleanup_retry(order_id: str, kind: str, err: str) -> None:
+    """Удаление/открепление по сроку не удалось — повтор с нарастающей паузой (1 мин → 1 ч) до 72 ч."""
+    e = ad.get(order_id)
+    if not e:
+        return
+    p = _post(e)
+    now = time.time()
+    due_key = "delete_at" if kind == "delete" else "unpin_at"
+    due = p.get(due_key) or now
+    if now - due >= CLEANUP_GIVE_UP_SEC:
+        for k in (due_key, f"{kind}_retry_at", f"{kind}_tries"):
+            p.pop(k, None)
+        _save_post(order_id, p)
+        what = "удалить пост не вышло" if kind == "delete" else "открепить пост не вышло"
+        await _notify_admin(f"⚠️ Срок по заказу #{order_id} закончился, но {what} за 72 ч попыток: "
+                            f"{html.escape(err)}\nСделайте это вручную: {html.escape(p.get('link', ''))}", None)
+        return
+    tries = int(p.get(f"{kind}_tries", 0)) + 1
+    p[f"{kind}_tries"] = tries
+    p[f"{kind}_retry_at"] = now + min(60 * 2 ** (tries - 1), 3600)
+    alert = _rights_problem(err) and not p.get("rights_alerted")
+    if alert:
+        p["rights_alerted"] = True
+    _save_post(order_id, p)
+    logger.warning(f"ad_autopost: #{order_id} — {kind} не удалось ({err}), повтор №{tries}")
+    if alert:
+        await _notify_admin(f"⚠️ У бота нет прав в канале, чтобы {'удалить' if kind == 'delete' else 'открепить'} "
+                            f"пост по заказу #{order_id}: {html.escape(err)}\nВключите боту права администратора "
+                            "(«Удаление» и «Закрепление»). Я продолжу пробовать сам.", None)
 
 
 async def set_pin(order_id: str, pin: bool) -> Tuple[bool, str]:
@@ -1686,10 +1855,13 @@ async def set_pin(order_id: str, pin: bool) -> Tuple[bool, str]:
         else:
             await _bot().unpin_chat_message(cfg().channel_id, message_id=ids[0])
     except Exception as ex:
-        return False, f"{type(ex).__name__}: {str(ex)[:150]}"
+        if pin or not _already_gone(ex):          # «уже не закреплён» — откреплять больше нечего
+            return False, f"{type(ex).__name__}: {str(ex)[:150]}"
+    p = _post(ad.get(order_id) or e)
     p["pinned"] = pin
     if not pin:
-        p.pop("unpin_at", None)
+        for k in ("unpin_at", "unpin_retry_at", "unpin_tries"):
+            p.pop(k, None)
     _save_post(order_id, p)
     return True, ""
 
@@ -1796,21 +1968,18 @@ async def _tick() -> None:
                                     "Проверьте канал: если поста нет — нажмите «🔁 Повторить»; если пост вышел — "
                                     "«✍️ Опубликую сам» и пришлите мне ссылку на него.", _kb_failed(oid))
             elif st == PUBLISHED:
-                if p.get("unpin_at") and p["unpin_at"] <= now and p.get("pinned"):
+                # Срок закрепа/поста вышел: открепляем/удаляем. Сбой — повтор с паузой до 72 ч (срок не стираем)
+                if (p.get("unpin_at") and p["unpin_at"] <= now and p.get("pinned")
+                        and p.get("unpin_retry_at", 0) <= now and not p.get("deleted")):
                     ok, err = await set_pin(oid, False)
                     if not ok:
-                        p = _post(ad.get(oid) or e)
-                        p.pop("unpin_at", None)
-                        _save_post(oid, p)
-                        await _notify_admin(f"⚠️ Не смог открепить пост #{oid}: {html.escape(err)}", None)
-                if p.get("delete_at") and p["delete_at"] <= now and not p.get("deleted"):
+                        await _cleanup_retry(oid, "unpin", err)
+                    p = _post(ad.get(oid) or e)
+                if (p.get("delete_at") and p["delete_at"] <= now and not p.get("deleted")
+                        and p.get("delete_retry_at", 0) <= now):
                     ok, err = await delete_post(oid)
-                    if not ok:   # удалилось — видно в карточке; не удалилось — нужен вы
-                        p = _post(ad.get(oid) or e)
-                        p.pop("delete_at", None)
-                        _save_post(oid, p)
-                        await _notify_admin(f"⚠️ Срок по заказу #{oid} закончился, но удалить пост не вышло: "
-                                            f"{html.escape(err)}", None)
+                    if not ok:   # удалилось — видно в карточке; не удалилось — повторим сами
+                        await _cleanup_retry(oid, "delete", err)
             elif st in (COLLECT, CONFIRM) and not p.get("reminded") and now - p.get("stage_ts", now) > remind_sec:
                 if st == COLLECT and (post_text(p) or p["images"]):
                     if now - p.get("last_content_ts", now) < remind_sec:

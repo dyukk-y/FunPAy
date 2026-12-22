@@ -67,18 +67,31 @@ class FakeBot:
         self.calls.append(("pin", chat_id, message_id))
 
     async def unpin_chat_message(self, chat_id, message_id=None, **kw):
+        self._maybe_fail("unpin")
         self.calls.append(("unpin", chat_id, message_id))
 
     async def forward_message(self, chat_id, from_chat_id, message_id, **kw):
         if getattr(self, "forward_fails", False):
             raise RuntimeError("Bad Request: message can't be forwarded")
+        self._maybe_fail("forward")
         self.calls.append(("forward", chat_id, from_chat_id, message_id))
         return self._msg(chat_id)
 
+    fail_ops = {}                       # операция → сколько раз подряд упасть (имитация сбоя сети)
+    fail_exc = None
+
+    def _maybe_fail(self, op):
+        n = self.fail_ops.get(op, 0)
+        if n:
+            self.fail_ops[op] = n - 1
+            raise (self.fail_exc or RuntimeError)("Telegram server says - Network error")
+
     async def delete_messages(self, chat_id, ids):
+        self._maybe_fail("delete")
         self.calls.append(("delete", chat_id, list(ids)))
 
     async def delete_message(self, chat_id, mid):
+        self._maybe_fail("delete")
         self.calls.append(("delete1", chat_id, mid))
 
     def channel_posts(self):
@@ -141,7 +154,9 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setattr(funpay_client.accounts_manager, name, lambda *_a: cl)
     monkeypatch.setattr(funpay_client.accounts_manager, "active", lambda: cl)
     bot = FakeBot()
+    bot.fail_ops = {}
     monkeypatch.setattr(notif, "_bot_ref", bot)
+    monkeypatch.setattr(ap, "_retry_pause", lambda attempt: 0, raising=False)
     admin = []
 
     async def fake_all(text, markup=None, photo_url=None):
@@ -532,14 +547,20 @@ def test_repost_in_regular_ad_lot_and_change_of_mind(env):
 
 
 def test_repost_impossible(env):
+    """Дефект 7 (изменённый тест): пересылка запрещена → просим текст и фото и публикуем обычным постом."""
     env.bot.forward_fails = True
     env.pay("RPT00003", "Репост 24ч")
     env.buyer("https://t.me/protected_chan/9"); env.buyer("да")
     assert env.bot.channel_posts() == []
-    assert "не получилось переслать" in env.admin[-1] and "задерживается" in fp_texts(env)[-1]
+    assert "Пришлите, пожалуйста, текст поста" in fp_texts(env)[-1]
+    assert env.ad.get("RPT00003")["post"]["stage"] == "collect"
     env.clock["t"] += 3600
     env.run(env.ap._tick())                                            # не долбим Telegram повторами
     assert env.bot.channel_posts() == []
+    env.buyer("Мой канал про рыбалку @fish"); env.buyer("готово"); env.buyer("да")
+    posts = env.bot.channel_posts()
+    assert len(posts) == 1 and posts[0][0] == "send_message" and posts[0][2] == "Мой канал про рыбалку @fish"
+    assert fp_texts(env)[-1].startswith("https://t.me/c/2120185316/")
 
 
 def test_private_channel_link(env):
@@ -954,3 +975,128 @@ def test_second_order_while_first_is_queued(env):
 def test_time_request_phrases(text, ok):
     from modules.ad_autopost import time_request
     assert bool(time_request(text)) is ok
+
+
+# ─── Этап 1: надёжная публикация ─────────────────────────────────────────────
+
+def _publish_simple(env, oid="REL00001", title="Пост на 24 часа + закреп на 12 часов"):
+    env.pay(oid, title)
+    env.buyer("Текст рекламы"); env.buyer("готово"); env.buyer("да")
+    assert env.ad.get(oid)["post"]["stage"] == "published"
+
+
+def test_delete_retries_after_network_error(env):
+    """Дефект 5: сбой сети при удалении — повторы, срок не стирается, пост не висит вечно."""
+    _publish_simple(env)
+    env.bot.fail_ops["delete"] = 6                        # bulk + поштучно → несколько циклов подряд падают
+    env.clock["t"] += 24 * 3600 + 30
+    env.run(env.ap._tick())
+    p = env.ad.get("REL00001")["post"]
+    assert not p.get("deleted") and p.get("delete_at")    # срок не стёрт
+    for _ in range(10):
+        env.clock["t"] += 3600
+        env.run(env.ap._tick())
+    assert env.ad.get("REL00001")["post"].get("deleted")
+    assert not any("удалить пост не вышло" in a for a in env.admin)   # справился сам — вас не дёргал
+
+
+def test_unpin_retries_after_network_error(env):
+    _publish_simple(env)
+    env.bot.fail_ops["unpin"] = 2
+    env.clock["t"] += 12 * 3600 + 30
+    env.run(env.ap._tick())
+    assert env.ad.get("REL00001")["post"].get("pinned")
+    for _ in range(3):
+        env.clock["t"] += 3600
+        env.run(env.ap._tick())
+    assert not env.ad.get("REL00001")["post"].get("pinned")
+    assert ("unpin", CHANNEL, 10) in env.bot.calls
+
+
+def test_delete_gives_up_after_72h_and_tells_you(env):
+    _publish_simple(env)
+    env.bot.fail_ops["delete"] = 10 ** 6
+    env.clock["t"] += 24 * 3600 + 30
+    for _ in range(80):
+        env.run(env.ap._tick())
+        env.clock["t"] += 3600
+    p = env.ad.get("REL00001")["post"]
+    assert not p.get("delete_at")                          # бросил после 72 ч
+    assert sum("удалить пост не вышло" in a for a in env.admin) == 1
+
+
+def test_already_deleted_post_counts_as_deleted(env):
+    _publish_simple(env)
+
+    async def gone(*a, **k):
+        raise RuntimeError("Bad Request: message to delete not found")
+    env.bot.delete_messages = gone
+    env.bot.delete_message = gone
+    env.clock["t"] += 24 * 3600 + 30
+    env.run(env.ap._tick())
+    assert env.ad.get("REL00001")["post"].get("deleted")
+
+
+def test_photo_download_failure_never_publishes_without_photo(env):
+    """Дефект 6: фото не скачалось → повторы, затем просьба прислать фото. Без фото не публикуем."""
+    from types import SimpleNamespace as NS2
+    ok = NS2(status_code=200, content=b"\xff\xd8" + b"x" * 500)
+    env.acc.session = NS2(get=lambda url, timeout=0, proxies=None: NS2(status_code=502, content=b""))
+    env.pay("PH000001", "Пост 24ч")
+    env.buyer("Текст с фото"); env.buyer(image="https://sfunpay.com/s/chat/p.jpg"); env.buyer("готово")
+    env.buyer("да")
+    assert env.bot.channel_posts() == []
+    for _ in range(4):
+        env.clock["t"] += 11 * 60
+        env.run(env.ap._tick())
+    assert env.bot.channel_posts() == []                   # без фото — не публикуем
+    assert "фото ещё раз" in fp_texts(env)[-1]
+    e = env.ad.get("PH000001")
+    assert e["post"]["stage"] == "collect" and post_text_of(env, e) == "Текст с фото"
+    env.acc.session = NS2(get=lambda url, timeout=0, proxies=None: ok)
+    env.buyer(image="https://sfunpay.com/s/chat/p2.jpg"); env.buyer("готово"); env.buyer("да")
+    posts = env.bot.channel_posts()
+    assert len(posts) == 1 and posts[0][0] == "send_photo" and posts[0][2] == "Текст с фото"
+
+
+def test_photo_link_gone_asks_buyer_at_once(env):
+    from types import SimpleNamespace as NS2
+    env.acc.session = NS2(get=lambda url, timeout=0, proxies=None: NS2(status_code=404, content=b""))
+    env.pay("PH000002", "Пост 24ч")
+    env.buyer("Текст"); env.buyer(image="https://sfunpay.com/s/chat/x.jpg"); env.buyer("готово"); env.buyer("да")
+    assert env.bot.channel_posts() == []
+    assert "фото ещё раз" in fp_texts(env)[-1]
+
+
+def post_text_of(env, e):
+    return env.ap.post_text(e["post"])
+
+
+def test_repost_network_error_is_retried(env):
+    """Дефект 7: обрыв сети при пересылке — не окончательная ошибка, повторяем."""
+    env.bot.fail_ops["forward"] = 1
+    env.pay("RPN00001", "Репост 24ч")
+    env.buyer("https://t.me/somechan/5"); env.buyer("да")
+    assert env.bot.channel_posts() == []
+    env.clock["t"] += 11 * 60
+    env.run(env.ap._tick())
+    assert env.bot.channel_posts()[0][0] == "forward"
+    assert fp_texts(env)[-1].startswith("https://t.me/c/2120185316/")
+
+
+def test_photo_downloaded_via_order_account(env, monkeypatch):
+    """Дефект 13: фото качается через аккаунт заказа, а не через активный."""
+    from types import SimpleNamespace as NS2
+    from core import funpay_client
+    env.pay("ACC00001", "Пост 24ч")
+    good, used = funpay_client.accounts_manager.get(0), []
+    broken = NS2(account=NS2(session=NS2(get=lambda *a, **k: used.append("active") or NS2(status_code=403, content=b"")),
+                             proxy=None))
+    orig_get = good.account.session.get
+    good.account.session = NS2(get=lambda *a, **k: used.append("order") or orig_get(*a, **k))
+    monkeypatch.setattr(funpay_client.accounts_manager, "active", lambda: broken)
+    monkeypatch.setattr(funpay_client.accounts_manager, "get", lambda i: good if i == 0 else None)
+    env.ad.update("ACC00001", acc=0)
+    env.buyer("Текст"); env.buyer(image="https://sfunpay.com/s/chat/a.jpg"); env.buyer("готово"); env.buyer("да")
+    assert env.bot.channel_posts()[0][0] == "send_photo"
+    assert "order" in used and "active" not in used
