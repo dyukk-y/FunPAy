@@ -56,6 +56,7 @@ _dirty = False
 _task: Optional[asyncio.Task] = None
 _msg_id: Optional[int] = None
 _msg_name: Optional[str] = None
+_file_id: Optional[str] = None                 # файл последней загрузки (для еженедельной проверки)
 _warned: set = set()
 _kdf_cache: dict = {}
 
@@ -252,6 +253,23 @@ async def _pinned_backup(bot, chat_id):
     return None
 
 
+def _remember_file(msg) -> None:
+    global _file_id
+    doc = getattr(msg, "document", None)
+    if doc is not None and getattr(doc, "file_id", None):
+        _file_id = doc.file_id
+
+
+async def _download_file(bot, file_id: str) -> Optional[bytes]:
+    try:
+        f = await bot.get_file(file_id)
+        buf = await bot.download_file(f.file_path)
+        return buf.read() if hasattr(buf, "read") else bytes(buf)
+    except Exception as e:
+        logger.warning(f"tg_backup: не удалось скачать копию: {e}")
+        return None
+
+
 async def _download_pinned(bot, admin) -> Optional[bytes]:
     global _msg_id, _msg_name
     pm = await _pinned_backup(bot, admin)
@@ -334,8 +352,9 @@ async def upload() -> bool:
     ok = False
     if _msg_id is not None:
         try:
-            await bot.edit_message_media(chat_id=admin, message_id=_msg_id,
-                                         media=InputMediaDocument(media=file, caption=CAPTION))
+            res = await bot.edit_message_media(chat_id=admin, message_id=_msg_id,
+                                               media=InputMediaDocument(media=file, caption=CAPTION))
+            _remember_file(res)
             ok = True
         except Exception as e:
             if "not modified" in str(e).lower():
@@ -352,6 +371,7 @@ async def upload() -> bool:
         try:
             m = await bot.send_document(admin, file, caption=CAPTION, disable_notification=True)
             _msg_id = m.message_id
+            _remember_file(m)
             try:
                 await bot.pin_chat_message(admin, _msg_id, disable_notification=True)
             except Exception as e:
@@ -522,7 +542,9 @@ async def verify_backup() -> bool:
     bot, admin = _bot(), _admin_id()
     if bot is None or admin is None:
         return False
-    raw = await _download_pinned(bot, admin)
+    raw = await _download_file(bot, _file_id) if _file_id else None
+    if raw is None:
+        raw = await _download_pinned(bot, admin)
     problem = None
     if raw is None:
         problem = "копия не найдена в чате"
@@ -568,8 +590,10 @@ async def _loop() -> None:
             if not ok:
                 _dirty = True
         try:
-            last = _state_db().kv_get("backup_verified_ts", 0) or 0
-            if time.time() - float(last) > VERIFY_EVERY_SEC and _msg_id is not None:
+            last = _state_db().kv_get("backup_verified_ts", None)
+            if last is None:                            # первый запуск: первая проверка — через неделю
+                _state_db().kv_set("backup_verified_ts", time.time())
+            elif time.time() - float(last) > VERIFY_EVERY_SEC and (_msg_id is not None or _file_id):
                 await verify_backup()
         except Exception as e:
             logger.debug(f"tg_backup verify: {e}")

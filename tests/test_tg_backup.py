@@ -25,7 +25,7 @@ class Bot:
         self.calls.append("send")
         self.files["f1"] = file.data
         self.last_name = file.filename
-        return NS(message_id=77)
+        return NS(message_id=77, document=NS(file_id="f1", file_name=file.filename))
 
     async def pin_chat_message(self, chat_id, mid, **kw):
         self.calls.append("pin")
@@ -263,3 +263,14 @@ def test_weekly_check_opens_backup(secrets_env, monkeypatch):
     secrets_env.bot.files["f1"] = b"broken" * 10
     assert asyncio.run(secrets_env.b.verify_backup()) is False
     assert any("копи" in t.lower() for t in secrets_env.told)
+
+
+
+def test_weekly_check_uses_uploaded_file_even_if_pin_is_missing(secrets_env, monkeypatch):
+    """Закреп пропал (или Telegram не вернул его) — проверка берёт файл последней загрузки, не шумит."""
+    monkeypatch.setenv("BACKUP_KEY", "k")
+    _seed_orders()
+    assert asyncio.run(secrets_env.b.upload())
+    secrets_env.bot.pinned = None
+    n = len(secrets_env.told)
+    assert asyncio.run(secrets_env.b.verify_backup()) is True and len(secrets_env.told) == n
