@@ -266,7 +266,7 @@ def test_reset_empty_done_dupes_and_edit_after_preview(env):
     env.buyer("Добавьте: скидка 10%")                          # дописал после предпросмотра
     assert fp_texts(env)[-1].startswith("Добавил к посту")
     env.buyer("всё верно")
-    assert env.bot.channel_posts()[0][2] == "Финальный текст\nДобавьте: скидка 10%"
+    assert env.bot.channel_posts()[0][2] == "Финальный текст\nскидка 10%"   # «Добавьте:» — не часть поста
 
 
 def test_two_orders_in_same_chat_one_by_one(env):
@@ -889,3 +889,68 @@ def test_buyer_confirms_before_publication(env):
     last = fp_texts(env)[-1]
     assert last.startswith("https://t.me/") and "Подтвердить" not in last
     assert env.ad.get("EARLY001")["status"] == "confirmed"
+
+
+# ─── 🗣 Живой язык покупателя ────────────────────────────────────────────────
+
+def test_intro_and_go_phrases_are_not_post_text(env):
+    env.pay("TALK0001", "Пост 24ч")
+    env.buyer("Вот текст:")
+    env.buyer("🔥 Лучший магазин аккаунтов! Скидки до 50% только сегодня. Заходи 👉 @best_shop")
+    env.buyer("всё, отправляйте")
+    assert "Проверьте, пожалуйста, пост" in fp_texts(env)[-1]
+    env.buyer("ага")
+    assert env.bot.channel_posts()[0][2] == "🔥 Лучший магазин аккаунтов! Скидки до 50% только сегодня. Заходи 👉 @best_shop"
+
+
+def test_intro_inside_message_is_stripped(env):
+    env.pay("TALK0002", "Пост 24ч")
+    env.buyer("Текст поста:\nКанал о путешествиях ✈️ Подпишись: @travel")
+    env.buyer("готово"); env.buyer("да")
+    assert env.bot.channel_posts()[0][2] == "Канал о путешествиях ✈️ Подпишись: @travel"
+
+
+def test_short_unclear_phrase_on_preview_is_not_added(env):
+    env.pay("TALK0003", "Пост 24ч")
+    env.buyer("Канал о путешествиях ✈️ Подпишись: @travel"); env.buyer("готово")
+    env.buyer("хм а это точно сегодня")
+    assert "Если пост верный — напишите «да»" in fp_texts(env)[-1]
+    assert env.ap.post_text(env.ad.get("TALK0003")["post"]) == "Канал о путешествиях ✈️ Подпишись: @travel"
+
+
+def test_repost_request_words_after_link_mean_repost(env):
+    env.pay("TALK0004", "Пост 24ч")
+    env.buyer("https://t.me/mychannel/123")
+    env.buyer("перешлите этот пост пожалуйста")
+    assert env.bot.channel_posts()[0][0] == "forward"
+
+
+def test_reschedule_while_queued(env):
+    env.pay("TALK0005", "Пост 24ч")
+    env.buyer("Канал о путешествиях ✈️ Подпишись: @travel"); env.buyer("завтра в 12:00")
+    env.buyer("готово"); env.buyer("да")
+    first = env.ad.get("TALK0005")["post"]["publish_at"]
+    env.buyer("а можно в 10 утра вместо 12?")
+    p = env.ad.get("TALK0005")["post"]
+    assert p["stage"] == env.ap.QUEUED and p["publish_at"] == first - 2 * 3600
+    assert fp_texts(env)[-1].startswith("Хорошо, перенёс")
+    assert env.ap.notification_policy(NS(chat_id=777, text="а можно в 10 утра вместо 12?")) == (False, None)
+
+
+def test_second_order_while_first_is_queued(env):
+    """Первый пост ждёт в очереди — сообщения для второго заказа идут ко второму."""
+    env.pay("TWO00001", "Пост 24ч")
+    env.buyer("Канал о путешествиях ✈️ Подпишись: @travel"); env.buyer("завтра в 12:00")
+    env.buyer("готово"); env.buyer("да")
+    env.pay("TWO00002", "Пост 48ч")
+    env.buyer("Магазин скинов CS2 — дешево и быстро! @skins"); env.buyer("готово")
+    assert "Магазин скинов" in fp_texts(env)[-1]
+    assert env.ad.get("TWO00002")["post"]["stage"] == env.ap.CONFIRM
+    assert env.ad.get("TWO00001")["post"]["stage"] == env.ap.QUEUED
+
+
+@pytest.mark.parametrize("text,ok", [("перенесите на 15:00", True), ("через 30 минут", True), ("через час", True),
+                                     ("Лучший канал 2024 года", False)])
+def test_time_request_phrases(text, ok):
+    from modules.ad_autopost import time_request
+    assert bool(time_request(text)) is ok

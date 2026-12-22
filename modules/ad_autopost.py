@@ -126,11 +126,11 @@ _REPOST_WORDS = re.compile(r"репост|перешл|пересл|пересл
 _BUTTON_LINE = re.compile(r"^\s*(?:кнопк[аиу]?|button)\s*[:\-—–]\s*(?P<text>.+?)\s*[-—–|:]\s*"
                           r"(?P<url>(?:https?://|t\.me/)\S+)\s*$", re.I)
 # «завтра в 18:00», «опубликуйте в 15.30», «сегодня в 20», «через 2 часа»
-_TIME_HINT = re.compile(r"опубл|выл|выкла|постав|размест|разме|время|сегодня|завтра|послезавтра|можно|пожалуйста|"
+_TIME_HINT = re.compile(r"опубл|выл|выкла|постав|размест|разме|время|сегодня|завтра|послезавтра|можно|пожалуйста|перен|"
                         r"через|утром|вечером|\bв\s*\d", re.I)
 _TIME_AT = re.compile(r"(?:(?P<day1>сегодня|завтра|послезавтра)\s*)?(?:в|к|на|около)?\s*(?P<h>\d{1,2})"
                       r"(?:[:.](?P<m>\d{2})|\s*(?:час\w*|ч)\b)?(?:\s*(?P<day2>сегодня|завтра|послезавтра))?(?!\d)", re.I)
-_TIME_IN = re.compile(r"через\s*(?P<n>\d{1,2})\s*(?:час\w*|ч\b)", re.I)
+_TIME_IN = re.compile(r"через\s*(?:(?P<n>\d{1,2})\s*)?(?P<u>час\w*|ч\b|мин\w*)", re.I)
 
 _locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _tasks: set = set()
@@ -219,8 +219,12 @@ def _orders_in_chat(chat_id) -> List[dict]:
 def buyer_order_for_chat(chat_id) -> Optional[dict]:
     """Заказ, по которому покупатель сейчас присылает пост (самый ранний).
     Посты в очереди / на проверке тоже: покупатель может написать «заново»."""
-    for e in _orders_in_chat(chat_id):
-        if _post(e).get("stage") in ACTIVE_BUYER_STAGES + (QUEUED, APPROVAL):
+    orders = _orders_in_chat(chat_id)
+    for e in orders:                       # сначала тот, по которому покупатель сейчас присылает пост
+        if _post(e).get("stage") in ACTIVE_BUYER_STAGES:
+            return e
+    for e in orders:
+        if _post(e).get("stage") in (QUEUED, APPROVAL):
             return e
     return None
 
@@ -326,6 +330,11 @@ def notification_policy(message) -> Tuple[bool, Optional[str]]:
     with ad._lock:
         allx = [x for x in ad._load().values() if str(x.get("chat_id")) == str(chat_id)]
     items = [x for x in allx if (x.get("post") or {}).get("stage") in SILENT_STAGES]
+    text0 = getattr(message, "text", "") or ""
+    just_published = [x for x in allx if (x.get("post") or {}).get("stage") == PUBLISHED
+                      and time.time() - (x["post"].get("published_ts") or 0) < 3600]
+    if not items and just_published and text0 and (_is_ack(text0) or soft_yes(text0)):
+        return False, None              # «да», «спасибо» сразу после публикации — вам не нужно
     if not items:
         # пост по заказу публикуете вы — пересылаем всё, с пометкой, к какому заказу относится
         mine = [x for x in allx if x.get("status") == ad.WAITING
@@ -334,19 +343,28 @@ def notification_policy(message) -> Tuple[bool, Optional[str]]:
             e = sorted(mine, key=lambda x: x.get("ts", 0))[0]
             return True, f"📝 Заказ рекламы #{e['order_id']} — пост публикуете вы"
         return True, None
-    e = sorted(items, key=lambda x: x.get("ts", 0))[0]
+    items = sorted(items, key=lambda x: x.get("ts", 0))
+    # тот же заказ, к которому бот отнесёт сообщение: сначала тот, по которому покупатель присылает пост
+    e = next((x for x in items if _post(x).get("stage") in ACTIVE_BUYER_STAGES), items[0])
     text = getattr(message, "text", "") or ""
     st = _post(e).get("stage")
     if st not in ("pending", "collect", "confirm"):
         # Бот не собирает пост (очередь, проверка, отмена, сбой) — всё, что покупатель пишет по делу, нужно вам
-        if text and (_is_ack(text) or soft_yes(text) or is_buyer_command(text, chat_id)
+        if text and (_is_ack(text) or soft_yes(text) or is_buyer_command(text, chat_id) or time_request(text)
                      or _is(_RESET, text) or (looks_like_question(text) and faq_answer(e, text))):
             return False, None
         return True, f"💬 Сообщение по заказу рекламы #{e['order_id']}"
+    if text and time_request(text):
+        return False, None              # бот сам ответил «Хорошо, опубликую …»
     if text and looks_like_question(text) and not is_buyer_command(text, chat_id):
         if faq_answer(e, text):
             return False, None          # бот ответил сам
         return True, f"❓ Вопрос по заказу рекламы #{e['order_id']}"
+    if (text and st == "confirm" and unclear_in_confirm(text, post_text(_post(e)), _post(e))
+            and not (_is_ack(text) or soft_yes(text) or go_phrase(text) or change_request(text)
+                     or is_buyer_command(text, chat_id) or _is(_RESET | _YES | _DONE, text)
+                     or (_post(e).get("kind") == "repost" and _REPOST_WORDS.search(text)))):
+        return True, f"💬 Сообщение по заказу рекламы #{e['order_id']}"
     return False, None
 
 
@@ -567,12 +585,13 @@ def time_request(text: str, now: Optional[float] = None) -> Optional[float]:
     now = now or time.time()
     m = _TIME_IN.search(t)
     if m:
-        return now + int(m.group("n")) * 3600
+        n = int(m.group("n") or 1)                       # «через час» = через 1 час
+        return now + n * (60 if m.group("u").startswith("мин") else 3600)
     m = _TIME_AT.search(t)
     if not m:
         return None
     # Это просьба, а не текст поста: есть «опубликуйте/поставьте/можно…» или кроме времени почти ничего нет
-    verbs = re.search(r"опубл|выл|выкла|постав|размест|время|можно|пожалуйста|хочу|нужно|надо|давайте|сможете", t)
+    verbs = re.search(r"опубл|выл|выкла|постав|размест|время|можно|пожалуйста|хочу|нужно|надо|давайте|сможете|перен", t)
     rest = re.sub(r"сегодня|завтра|послезавтра|утром|вечером|днем|около|примерно", " ", t.replace(m.group(0), " "))
     if not verbs and re.findall(r"[a-zа-я]{2,}|\d+%", rest):
         return None
@@ -625,6 +644,36 @@ _CHANGE = re.compile(r"^\s*(нет\b|не так|не то|неправильн�
                      r"уберите|убери|удалите|удали|ошибк)", re.I)
 _CHANGE_ANY = re.compile(r"\b(поменяй|поменяйте|измените|измени|исправьте|исправь|замените|замени|уберите|убери|"
                          r"переделайте|переделай|опечатк|ошибк)", re.I)
+
+
+# «Вот текст:», «Текст поста:», «а для второго заказа вот пост —» — вступление, не часть поста
+_INTRO = re.compile(r"^\s*(?:(?:[^\n]{0,30}?\s)?(?:вот|держите|ловите|лови)\s+(?:мой\s+|наш\s+)?(?:текст|пост)\w*"
+                    r"(?:\s+(?:поста|рекламы|для\s+\S+(?:\s+заказа)?))?"
+                    r"|(?:мой\s+)?(?:текст|пост)(?:\s+(?:поста|рекламы|для\s+\S+(?:\s+заказа)?))?)\s*[:\-—–]\s*", re.I)
+_INTRO_ONLY = re.compile(r"^\s*(?:вот|держите|ловите|лови)(?:\s+(?:мой|наш))?(?:\s+(?:текст|пост)\w*)?"
+                         r"(?:\s+(?:поста|рекламы))?\s*[:.!👇⬇️]*\s*$", re.I)
+# «всё, отправляйте», «можно публиковать», «выкладывайте» — пост собран
+_GO = re.compile(r"^\s*(?:(?:все|всё|это все|это всё|ну|ок|да)[\s,!.]*)*(?:отправля\w*|публику\w*|опубликуй\w*|"
+                 r"выкладыва\w*|размеща\w*|запуска\w*|можно\s+(?:публиковать|выкладывать|размещать|отправлять))"
+                 r"[\s!.)]*(?:пожалуйста|плиз|пж)?[\s!.)]*$", re.I)
+
+
+def strip_intro(text: str) -> str:
+    """Убирает вступление («Вот текст:») в начале сообщения. Целиком вступление → ''."""
+    t = text or ""
+    if _INTRO_ONLY.match(t):
+        return ""
+    m = _INTRO.match(t)
+    if m and t[m.end():].strip():
+        return t[m.end():].lstrip()
+    if m and not t[m.end():].strip():
+        return ""
+    return t
+
+
+def go_phrase(text: str) -> bool:
+    t = (text or "").strip()
+    return 0 < len(t) <= 50 and "\n" not in t and bool(_GO.match(t))
 
 
 def soft_yes(text: str) -> bool:
@@ -954,6 +1003,21 @@ async def _handle_buyer(e: dict, message) -> None:
 
     # Пост уже в очереди / на проверке: можно только начать заново, остальное — обычная переписка
     if stage in (QUEUED, APPROVAL):
+        want = time_request(text) if text and not image else None
+        if want:
+            # «а можно в 10 утра вместо 12?» — переносим публикацию
+            p["want_at"] = want
+            if stage == QUEUED:
+                p.update(stage=READY, stage_ts=time.time())
+                p.pop("publish_at", None)
+            _save_post(oid, p)
+            if stage == QUEUED:
+                p["rescheduled"] = True
+                _save_post(oid, p)
+                _spawn(request_publish(oid, approved=True))   # встанет в очередь на новое время и сообщит
+            else:
+                await ad._send_to_buyer(e, f"Хорошо, опубликую {_fmt_ts(want)} по МСК 🙂")
+            return
         if text and not image and _is(_RESET, text):
             p.update(texts=[], images=[], stage=COLLECT, stage_ts=time.time(), acked=False, reminded=False,
                      locked_hint=False, kind="post")
@@ -1012,6 +1076,18 @@ async def _handle_buyer(e: dict, message) -> None:
             await ad._send_to_buyer(e, f"Передал вопрос продавцу — он ответит здесь же 🙂 {hint}")
         return
 
+    if (text and not image and p.get("kind") == "repost" and len(text) <= 80
+            and _REPOST_WORDS.search(text) and not _POST_LINK.search(text)):
+        # «перешлите этот пост пожалуйста» после ссылки — это просьба сделать репост, а не текст поста
+        if stage == CONFIRM:
+            p.update(stage=APPROVAL if cfg().require_approval else READY, stage_ts=time.time(),
+                     approved_ts=time.time())
+            _save_post(oid, p)
+            _spawn(request_publish(oid))
+        else:
+            await _show_preview(e, p)
+        return
+
     if text and not image and stage in (COLLECT, CONFIRM):
         # Ссылка на пост закрытого канала — переслать не получится
         if is_private_post_link(text) and not post_text(p):
@@ -1046,6 +1122,26 @@ async def _handle_buyer(e: dict, message) -> None:
                                        "Или напишите «заново», чтобы собрать пост с нуля.")
             return
 
+    explicit_add = False
+    if text and not image and stage in (COLLECT, CONFIRM):
+        stripped = strip_intro(text)
+        if not stripped:
+            _save_post(oid, p)                # «Вот текст:» — ждём сам текст
+            return
+        text = stripped
+        if stage == COLLECT and go_phrase(text):
+            text = "готово" if has_content else text
+            if not has_content:
+                _save_post(oid, p)
+                await ad._send_to_buyer(e, "Я пока не получил текст поста 🙂 Пришлите его сюда (и фото, если нужно), "
+                                           "а потом напишите «готово».")
+                return
+        if stage == CONFIRM and go_phrase(text):
+            text = "да"
+        if stage == CONFIRM and _ADD.match(text) and text[_ADD.match(text).end():].strip():
+            text = text[_ADD.match(text).end():].strip()     # «Добавьте: скидка 10%» → «скидка 10%»
+            explicit_add = True
+
     # Команды (короткие сообщения)
     if text and not image:
         if _is(_RESET, text):
@@ -1073,8 +1169,8 @@ async def _handle_buyer(e: dict, message) -> None:
             _save_post(oid, p)
             _spawn(request_publish(oid))
             return
-        if stage == CONFIRM and _is_ack(text):
-            # «Спасибо», «ок, спасибо» — не правка поста
+        if stage == CONFIRM and (_is_ack(text) or (not explicit_add and unclear_in_confirm(text, post_text(p), p))):
+            # «Спасибо», «ок, спасибо», короткая непонятная фраза — не правка поста (её видит продавец)
             _save_post(oid, p)
             if not p.get("confirm_hint"):
                 p["confirm_hint"] = True
@@ -1130,6 +1226,23 @@ async def _handle_buyer(e: dict, message) -> None:
     _save_post(oid, p)
     if first_ack:
         await ad._send_to_buyer(e, "Принял ✅ Можете прислать ещё текст или фото. Когда всё — напишите «готово».")
+
+
+_ADD = re.compile(r"^\s*(?:и\s+)?(?:добав\w*|допиш\w*|ещ[её]\s+добав\w*)(?:\s+(?:в\s+пост|в\s+конец|ещ[её]|пожалуйста))*"
+                  r"\s*[:\-—–]?\s*", re.I)
+
+
+def unclear_in_confirm(text: str, current: str = "", p: Optional[dict] = None) -> bool:
+    """Короткая фраза на предпросмотре, которая не «да», не правка и не новый текст поста:
+    дописывать её в пост опасно — пусть уточнит (а продавец увидит сообщение)."""
+    t = (text or "").strip()
+    if not t or "\n" in t or len(t) > 40 or re.search(r"https?://|t\.me/|@\w", t):
+        return False
+    if p and (p.get("prefilled") or p.get("kind") == "repost" or p.get("replace_next")):
+        return False                      # ждём новый текст поста — короткий тоже годится
+    if _ADD.match(t) and t[_ADD.match(t).end():].strip():
+        return False                      # «Добавьте: скидка 10%»
+    return not (current and is_revision(t, current))
 
 
 def _limits_problem(p: dict) -> Optional[str]:
@@ -1266,7 +1379,10 @@ async def request_publish(order_id: str, approved: bool = False, now: bool = Fal
                     p.update(stage=QUEUED, publish_at=when, stage_ts=time.time())
                     _save_post(order_id, p)
                     if not already:
-                        await ad._send_to_buyer(e, f"Спасибо! Ваш пост будет опубликован {_fmt_ts(when)} по МСК — "
+                        head = "Хорошо, перенёс 🙂 Опубликую" if p.pop("rescheduled", False) else \
+                            "Спасибо! Ваш пост будет опубликован"
+                        _save_post(order_id, p)
+                        await ad._send_to_buyer(e, f"{head} {_fmt_ts(when)} по МСК — "
                                                    f"{reason}. Я пришлю ссылку сразу после публикации.")
                         pass   # карточка заказа покажет «🕒 В очереди»
                     return
