@@ -111,6 +111,11 @@ CREATE TABLE IF NOT EXISTS decisions (
     mode     TEXT NOT NULL,
     detail   TEXT
 );
+CREATE TABLE IF NOT EXISTS closed_orders (
+    order_id TEXT PRIMARY KEY,
+    ts       REAL NOT NULL,
+    counted  INTEGER NOT NULL DEFAULT 0
+);
 """
 
 

@@ -625,6 +625,8 @@ def split_buttons(text: str) -> Tuple[str, List[Tuple[str, str]]]:
 
 
 def _is_story(e: dict) -> bool:
+    if (e.get("post") or {}).get("story_offer"):
+        return False                         # покупатель согласился на обычный пост
     return (e.get("where") or "") == "в истории"
 
 
@@ -764,6 +766,13 @@ async def on_new_message(message) -> None:
                 if ce and await _buyer_command(ce, message, text):
                     return
         e = buyer_order_for_chat(chat_id)
+        if not e and text and not getattr(message, "image_link", None):
+            pe = _published_in_chat(chat_id)
+            if pe:
+                async with _locks[pe["order_id"]]:
+                    pe = ad.get(pe["order_id"])
+                    if pe and await _published_edit(pe, message, text):
+                        return
         if not e:
             # ID чата заказа не определился («users-…») — ищем заказ по нику покупателя
             name = (getattr(message, "author", "") or getattr(message, "chat_name", "") or "").strip()
@@ -782,6 +791,120 @@ async def on_new_message(message) -> None:
                 await _handle_buyer(e, message)
     except Exception as ex:
         logger.exception(f"ad_autopost.on_new_message: {ex}")
+
+
+MAX_POST_EDITS = 2                 # исправить опубликованный пост можно 2 раза
+EDIT_WAIT_SEC = 24 * 3600          # ждём исправленный текст сутки после просьбы
+_TYPO = re.compile(r"опечатк|ошибк\w* в (посте|тексте)|исправ\w*\s+(пост|текст|ошибк|опечат)|"
+                   r"поправ\w*\s+(пост|текст)|измени\w*\s+(пост|текст)", re.I)
+
+
+def _published_in_chat(chat_id) -> Optional[dict]:
+    """Последний опубликованный (ещё стоящий в канале) пост покупателя в этом чате."""
+    if not ad_fsm._autonomy():
+        return None
+    now = time.time()
+    for e in reversed(_orders_in_chat(chat_id)):
+        p = _post(e)
+        if (p.get("stage") == PUBLISHED and not p.get("deleted") and p.get("kind") != "repost"
+                and (not p.get("delete_at") or p["delete_at"] > now)):
+            return e
+    return None
+
+
+async def _published_edit(e: dict, message, text: str) -> bool:
+    """Раздел 5: опечатка после публикации — правим пост в канале (до 2 раз), с той же проверкой содержания.
+    → True, если сообщение было про правку (иначе это обычная переписка)."""
+    oid, p = e["order_id"], _post(e)
+    key = _msg_key(message)
+    if key in p["seen"]:
+        return True
+    now = time.time()
+    cur_text = split_buttons(post_text(p))[0]
+    waiting = now - float(p.get("edit_wait") or 0) < EDIT_WAIT_SEC
+    new_text = len(text) >= 20 and is_revision(text, cur_text) and text.strip() != post_text(p).strip()
+    asks = bool(_TYPO.search(text)) and not new_text
+    if not (asks or (new_text and (waiting or len(text) >= 0.6 * len(cur_text)))):
+        return False
+    p["seen"] = (p["seen"] + [key])[-300:]
+    edits = int(p.get("edits", 0))
+    if edits >= MAX_POST_EDITS:
+        _save_post(oid, p)
+        await ad._send_to_buyer(e, f"Пост уже исправляли {MAX_POST_EDITS} раза — больше правок после публикации, "
+                                   "к сожалению, сделать нельзя 🙏")
+        return True
+    if not p.get("text_slot"):
+        _save_post(oid, p)
+        from core import decisions
+        decisions.log(oid, "digest_edit_unavailable", "покупатель просит правку, а где текст поста — неизвестно")
+        await ad._send_to_buyer(e, "Этот пост автоматически исправить не получится — передал вашу просьбу продавцу 🙏")
+        return True
+    if asks:
+        p["edit_wait"] = now
+        _save_post(oid, p)
+        await ad._send_to_buyer(e, "Конечно 🙂 Пришлите исправленный текст поста целиком — я заменю его в канале. "
+                                   f"Исправить пост после публикации можно {MAX_POST_EDITS - edits} раз(а).")
+        return True
+    ok, why = await _apply_edit(oid, p, text)
+    p = _post(ad.get(oid) or e)
+    p["seen"] = (p["seen"] + [key])[-300:]
+    if ok:
+        p.pop("edit_wait", None)
+    _save_post(oid, p)
+    await ad._send_to_buyer(e, f"Исправил пост ✅ {p.get('link', '')}" if ok else f"Не получилось исправить пост: {why}")
+    return True
+
+
+async def _apply_edit(oid: str, p: dict, new_raw: str) -> Tuple[bool, str]:
+    """Проверка содержания и правка текста в канале (тем же способом, каким пост был отправлен)."""
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+    from core import decisions
+    from core import moderation as mod
+    slot = p["text_slot"]
+    new_text, new_buttons = split_buttons(new_raw)
+    old_buttons = split_buttons(post_text(p))[1]
+    if new_buttons and not slot.get("markup"):
+        return False, "кнопки под альбомом после публикации добавить нельзя — исправьте только текст"
+    v = await mod.check_post(new_text, p["images"], new_buttons)
+    if v.action == mod.WAIT:
+        decisions.log(oid, "digest_edit_wait", "правку поста не проверить — ИИ недоступен")
+        return False, "сейчас не могу проверить новый текст — попробуйте, пожалуйста, чуть позже"
+    if not v.ok:
+        decisions.log(oid, f"edit_{v.action}", v.reason)
+        return False, f"новый текст не прошёл проверку ({v.reason})"
+    final = new_text
+    footer = (cfg().footer or "").strip()
+    if footer:
+        final = f"{final}\n\n{footer}" if final else footer
+    if slot["how"] == "caption" and len(final) > MAX_CAPTION:
+        return False, f"текст длиннее, чем помещается под фото ({MAX_CAPTION} символов) — сократите, пожалуйста"
+    if len(final) > 4096:
+        return False, "текст слишком длинный для одного сообщения Telegram"
+    markup = None
+    if slot.get("markup") and (new_buttons or old_buttons):
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, url=u)] for t, u in new_buttons]) \
+            if new_buttons else InlineKeyboardMarkup(inline_keyboard=[])
+    bot = _bot()
+    try:
+        if slot["how"] == "caption":
+            await bot.edit_message_caption(chat_id=cfg().channel_id, message_id=slot["mid"], caption=final,
+                                           parse_mode=None, reply_markup=markup)
+        else:
+            extra = {"link_preview_options": LinkPreviewOptions(url=slot["preview"], prefer_large_media=True,
+                                                                show_above_text=True)} if slot.get("preview") else {}
+            await bot.edit_message_text(text=final, chat_id=cfg().channel_id, message_id=slot["mid"],
+                                        parse_mode=None, reply_markup=markup, **extra)
+    except Exception as ex:
+        if "not modified" not in str(ex).lower():
+            logger.warning(f"ad_autopost: правка поста #{oid}: {ex}")
+            return False, "Telegram не дал изменить пост — передал просьбу продавцу"
+    cur = ad.get(oid)
+    pc = _post(cur)
+    pc["texts"] = [new_raw]
+    pc["edits"] = int(pc.get("edits", 0)) + 1
+    _save_post(oid, pc)
+    decisions.log(oid, "post_edited", f"пост исправлен по просьбе покупателя ({pc['edits']}/{MAX_POST_EDITS})")
+    return True, ""
 
 
 def _maybe_ad_chat(message) -> bool:
@@ -889,6 +1012,27 @@ async def _buyer_command(e: dict, message, text: str) -> bool:
         return True
     if _is(_CMD_CANCEL, text):
         seen()
+        from core import refunds
+        if p is not None and st in IN_FLIGHT + (MANUAL,):
+            res = await refunds.refund(oid, e.get("acc", 0), e.get("price"), "покупатель попросил отменить заказ "
+                                       "до публикации", "cancel")
+            if res in (refunds.DONE, refunds.QUEUED, refunds.ALREADY):
+                await ad._send_to_buyer(e, "Хорошо, отменил заказ и " + ("вернул деньги" if res != refunds.QUEUED
+                                        else "оформил возврат — деньги вернутся, как только FunPay его проведёт")
+                                        + " 🙏 Если реклама снова понадобится — будем рады!", key=f"{oid}:cancel-msg")
+                if res == refunds.QUEUED:          # возврат проведётся позже — публиковать нельзя (мы уже под _locks[oid])
+                    cur = ad.get(oid)
+                    pc = _post(cur) if cur else None
+                    if pc is not None and pc.get("stage") in IN_FLIGHT + (MANUAL,):
+                        pc.update(prev_stage=pc.get("stage"), stage=PAUSED, stage_ts=time.time())
+                        _save_post(oid, pc)
+                return True
+        elif p is not None and st == PUBLISHED and not p.get("deleted") and ad_fsm._autonomy():
+            from core import decisions
+            decisions.log(oid, "cancel_after_publish", "покупатель просит отмену после публикации — объяснили")
+            await ad._send_to_buyer(e, "Пост уже опубликован, услуга оказана 🙏 Если в посте что-то не так — "
+                                       "напишите, что поправить. Возврат после публикации не предусмотрен.")
+            return True
         if p is not None and st in IN_FLIGHT + (MANUAL,):
             p.update(prev_stage=st, stage=PAUSED, stage_ts=time.time())
             _save_post(oid, p)
@@ -963,6 +1107,17 @@ async def cancel_order(order_id: str, reason: str = "возврат денег")
         return
     p = _post(e)
     if p.get("stage") == PUBLISHED and not p.get("deleted"):
+        from core import decisions
+        if await decisions.decide(order_id, "delete_after_refund", f"возврат ({reason}), а пост в канале — удаляю"):
+            ok, err = await delete_post(order_id)
+            if ok:
+                cur = ad.get(order_id)
+                pc = _post(cur) if cur else p
+                pc.update(stage=CANCELLED, stage_ts=time.time())
+                _save_post(order_id, pc)
+                return
+            await _cleanup_retry(order_id, "delete", err)
+            return
         await _notify_admin(f"↩️ По заказу #{order_id} сделан возврат, а пост уже в канале: {html.escape(p.get('link', ''))}\n"
                             "Удалить его?", _kb_post(order_id))
         return
@@ -1380,6 +1535,8 @@ async def _request_publish_locked(order_id: str, approved: bool, now: bool) -> N
             await ad._send_to_buyer(e, "Спасибо! Пост передан на проверку — опубликую в ближайшее время 🙌")
             await _notify_admin(_approval_card(e, p), _kb_approval(order_id))
             return
+        if not now and not await _moderate(order_id, e, p):   # 🛡 проверка содержания (раздел 5)
+            return
         if not now and not _is_story(e):      # история не занимает ленту — очередь «топа» не нужна
             when, reason = planned_time(order_id)
             if when - time.time() > 30:
@@ -1397,6 +1554,95 @@ async def _request_publish_locked(order_id: str, approved: bool, now: bool) -> N
         p.update(stage=PUBLISHING, stage_ts=time.time())
         _save_post(order_id, p)
     await _do_publish(order_id)
+
+
+MOD_WAIT_SEC = 600            # ИИ-проверка недоступна — повтор через 10 минут (пост ждёт, не публикуется)
+MOD_FIX_ATTEMPTS = 2          # отклонённый пост можно исправить 2 раза, дальше — возврат
+MOD_CACHE_SEC = 6 * 3600      # одобренный пост повторно не проверяем 6 часов
+LINKS_CHECK_SEC = 6 * 3600    # ссылки опубликованного поста — раз в 6 часов
+
+
+def owner_approved_content(order_id: str) -> None:
+    """Вы нажали «✅ Опубликовать» на карточке проверки: этот пост (именно этот текст) проверку прошёл."""
+    from core import moderation as mod
+    e = ad.get(order_id)
+    if not e:
+        return
+    p = _post(e)
+    text, buttons = split_buttons(post_text(p))
+    p["mod_owner_ok"] = mod.content_hash(text, p["images"], buttons)
+    _save_post(order_id, p)
+
+
+async def _moderate(order_id: str, e: dict, p: dict) -> bool:
+    """Проверка содержания перед публикацией (вызывается под _locks[order_id]). True — можно публиковать.
+    allow → дальше; fix/reject → причина покупателю, 2 попытки исправить, потом возврат;
+    ИИ недоступен → пост ждёт. Теневой режим: решение записывается, отклонённый пост — на вашу проверку."""
+    from core import decisions
+    from core import moderation as mod
+    if p.get("kind") == "repost":
+        return True        # текст чужого поста до пересылки не виден боту (см. DECISIONS.md)
+    text, buttons = split_buttons(post_text(p))
+    h = mod.content_hash(text, p["images"], buttons)
+    if p.get("mod_owner_ok") == h:
+        return True
+    cache = p.get("moderation") or {}
+    if cache.get("h") == h and cache.get("action") == mod.ALLOW and time.time() - cache.get("ts", 0) < MOD_CACHE_SEC:
+        return True
+    v = await mod.check_post(text, p["images"], buttons)
+    now_ts = time.time()
+    p["moderation"] = {"h": h, "action": v.action, "reason": v.reason, "source": v.source, "ts": now_ts}
+    auto = ad_fsm._autonomy()
+    if v.action == mod.ALLOW:
+        p["links"] = v.links
+        p["links_ts"] = now_ts
+        p.pop("mod_wait_since", None)
+        _save_post(order_id, p)
+        return True
+    decisions.log(order_id, f"moderation:{v.action}", f"{v.source}: {v.reason}",
+                  decisions.AUTO if auto else decisions.SHADOW)
+    if v.action == mod.WAIT:
+        if not auto:
+            _save_post(order_id, p)
+            return True    # теневой режим: как раньше — публикуем, а «пост бы ждал» записано в журнал
+        since = p.setdefault("mod_wait_since", now_ts)
+        if now_ts - since > 6 * 3600 and not p.get("mod_wait_told"):
+            p["mod_wait_told"] = True
+            decisions.log(order_id, "digest_ai_down", f"пост ждёт ИИ-проверки больше 6 ч ({v.reason})")
+        p.update(stage=QUEUED, publish_at=now_ts + MOD_WAIT_SEC, stage_ts=now_ts)
+        _save_post(order_id, p)
+        logger.warning(f"ad_autopost: #{order_id} — {v.reason}, пост ждёт и не публикуется")
+        return False
+    if not auto:
+        p.update(stage=APPROVAL, stage_ts=now_ts)
+        _save_post(order_id, p)
+        await _notify_admin(_approval_card(e, p) + f"\n\n🛡 <b>Проверка не пропустила:</b> {html.escape(v.reason)}",
+                            _kb_approval(order_id))
+        return False
+    n = int(p.get("mod_rejects", 0)) + 1
+    p["mod_rejects"] = n
+    if n > MOD_FIX_ATTEMPTS:
+        from core import refunds
+        p.update(stage=PAUSED, prev_stage=p.get("stage"), stage_ts=now_ts, handoff="content")
+        _save_post(order_id, p)
+        res = await refunds.refund(order_id, e.get("acc", 0), e.get("price"),
+                                   f"пост не прошёл проверку {n} раза: {v.reason}", "content")
+        if res in (refunds.DONE, refunds.QUEUED, refunds.ALREADY):
+            await ad._send_to_buyer(e, f"К сожалению, пост снова не прошёл проверку: {v.reason}. Опубликовать его "
+                                       "мы не можем, поэтому отменил заказ и "
+                                       + ("вернул деньги 🙏" if res != refunds.QUEUED else "оформил возврат денег 🙏"),
+                                    key=f"{order_id}:content-refund")
+        return False
+    left = MOD_FIX_ATTEMPTS - n + 1
+    p.update(stage=COLLECT, stage_ts=now_ts, texts=[], images=[], reminded=False, remind_log=[])
+    p.pop("kind", None)
+    p.pop("publish_at", None)
+    _save_post(order_id, p)
+    verb = "нужно поправить" if v.action == mod.FIX else "не прошёл проверку"
+    await ad._send_to_buyer(e, f"Извините, пост {verb}: {v.reason}. Пришлите, пожалуйста, исправленный пост целиком "
+                               f"(текст и фото) и напишите «готово». Попыток исправить: {left}.",
+                            key=f"{order_id}:mod:{h}")
+    return False
 
 
 def _client_for_acc(acc=None):
@@ -1506,7 +1752,10 @@ async def _do_publish(order_id: str) -> None:
     except Exception as ex:
         logger.debug(f"ad_autopost: проверка возврата #{order_id}: {ex}")
     if _is_story(e):
-        await _story_to_admin(order_id)
+        if ad_fsm._autonomy():
+            await _story_offer(order_id)
+        else:
+            await _story_to_admin(order_id)
         return
     ok, ch_msg = await channel_status(force=True)
     if not ok:
@@ -1554,7 +1803,7 @@ async def _do_publish(order_id: str) -> None:
     if not ids:
         await _fail(order_id, last_err or "Telegram не принял пост")
         return
-    await _after_published(order_id, ids)
+    await _after_published(order_id, ids, slot=_text_slot(text, images, ids, bool(split_buttons(post_text(p))[1])))
 
 
 async def _photo_problem(order_id: str, failed: List[str], permanent: bool) -> None:
@@ -1592,16 +1841,54 @@ async def _photo_problem(order_id: str, failed: List[str], permanent: bool) -> N
                                    "пришлю ссылку 🙏")
 
 
-async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: Optional[List[str]] = None) -> None:
+def _text_slot(text: str, images, ids: List[int], buttons: bool) -> Optional[dict]:
+    """Где в канале лежит текст поста (для правки опечатки после публикации): сообщение, способ, кнопки."""
+    n = len(images)
+    if not text:
+        return None
+    if n == 0:
+        return {"mid": ids[0], "how": "text", "markup": True}
+    if n == 1:
+        if len(ids) == 2:
+            return {"mid": ids[1], "how": "text", "markup": True}
+        if len(text) <= MAX_CAPTION:
+            return {"mid": ids[0], "how": "caption", "markup": True}
+        return {"mid": ids[0], "how": "text", "preview": images[0][0], "markup": True}
+    if len(text) <= MAX_CAPTION and not buttons:
+        return {"mid": ids[0], "how": "caption", "markup": False}
+    return {"mid": ids[n], "how": "text", "markup": True} if len(ids) > n else None
+
+
+async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: Optional[List[str]] = None,
+                           slot: Optional[dict] = None) -> None:
     """Пост в канале: закреп, удаление по сроку, топ, ссылка покупателю, карточка вам."""
     e = ad.get(order_id)
     p = _post(e)
+    if slot:
+        p["text_slot"] = slot
+    else:
+        p.pop("text_slot", None)          # пост найден после сбоя / репост — где текст, точно не знаем
     was = p.get("stage")
     now = time.time()
     d = _duration(e)
     link = link_for(ids[0])
     _remember_channel_mid(max(ids))
     p.pop("publish_intent", None)
+    if p.pop("keep_deadline", False):
+        # Пост пропал раньше срока и опубликован заново: срок прежний, покупателю — новая ссылка
+        p.update(stage=PUBLISHED, message_ids=ids, link=link, stage_ts=now, alive_ts=now, retries=0)
+        p.pop("pinned", None)
+        if p.get("unpin_at") and p["unpin_at"] > now:
+            try:
+                await _bot().pin_chat_message(cfg().channel_id, ids[0], disable_notification=True)
+                p["pinned"] = True
+            except Exception as ex:
+                logger.warning(f"ad_autopost: закреп после повторной публикации #{order_id}: {ex}")
+        _save_post(order_id, p)
+        until = f" Размещение — до {_fmt_ts(p['delete_at'])} МСК." if p.get("delete_at") else ""
+        await ad._send_to_buyer(e, f"Ваш пост пропал из канала раньше срока — я опубликовал его заново: {link}.{until}",
+                                key=f"{order_id}:relink:{link}")
+        return
     p.update(stage=PUBLISHED, message_ids=ids, link=link, published_ts=now, stage_ts=now, retries=0, photo_fail=0,
              top_until=now + (d.top_hours * 3600 if d and d.top_hours else 0))
     if d and not d.forever and d.hours > 0 and cfg().delete_after_expiry:
@@ -1705,6 +1992,23 @@ async def _repost_to_regular(order_id: str, why: BaseException) -> None:
     await ad._send_to_buyer(e, "Не получается переслать этот пост в наш канал — пересылка запрещена или канал "
                                "закрытый 😔 Пришлите, пожалуйста, текст поста и фото сюда — опубликую обычным "
                                "постом. Когда всё отправите — напишите «готово».")
+
+
+async def _story_offer(order_id: str) -> None:
+    """Раздел 5: боты не могут публиковать истории в канал (Bot API: postStory — только для бизнес-аккаунтов).
+    Предлагаем покупателю обычный пост на тот же срок или возврат."""
+    from core import decisions
+    async with _locks[order_id]:
+        e = ad.get(order_id)
+        p = _post(e) if e else None
+        if p is None or p.get("stage") != PUBLISHING:
+            return
+        p.update(stage=CONFIRM, stage_ts=time.time(), story_offer=True, reminded=False)
+        _save_post(order_id, p)
+    decisions.log(order_id, "story_offer", "реклама в истории невозможна для бота — предложен пост или возврат")
+    await ad._send_to_buyer(e, "Извините, Telegram не даёт ботам публиковать истории в канале 🙏 Могу опубликовать "
+                               "ваш пост обычным постом в канале на тот же срок — напишите «да». Или напишите "
+                               "«отменить заказ» — верну деньги.", key=f"{order_id}:story-offer")
 
 
 async def _story_to_admin(order_id: str) -> None:
@@ -2096,33 +2400,145 @@ async def _t_start_if_free(e: dict, now: float) -> None:
 async def _t_remind(e: dict, now: float) -> None:
     oid, p = e["order_id"], _post(e)
     st = p.get("stage")
-    if st == COLLECT and (post_text(p) or p["images"]):
+    n = ad_fsm.reminders_sent(p, ad_fsm.quiet_since(e))
+    if p.get("story_offer"):
+        text = ("Напоминаю 🙂 Истории бот публиковать не может: напишите «да» — опубликую ваш пост обычным постом "
+                "в канале на тот же срок, или «отменить заказ» — верну деньги.")
+    elif st == COLLECT and (post_text(p) or p["images"]):
         text = "Вы прислали часть поста 🙂 Если это всё — напишите «готово», и я покажу предпросмотр."
     elif st == COLLECT:
         text = "Напоминаю: пришлите, пожалуйста, текст рекламного поста (и фото, если нужно) — " \
                "затем напишите «готово» 🙌"
     else:
         text = "Пост готов к публикации 🙂 Если всё верно — напишите «да», если нужно исправить — «заново»."
+    if n >= 1 and not p.get("story_offer"):
+        text += " Если реклама уже не нужна — напишите «отменить заказ»."
     p["reminded"] = True
+    p["remind_log"] = (list(p.get("remind_log") or []) + [now])[-10:]
     _save_post(oid, p)
     await ad._send_to_buyer(e, text)
 
 
 async def _t_silent_buyer(e: dict, now: float) -> None:
-    """Покупатель молчит SILENT_BUYER_REFUND_H часов. Решение — возврат (раздел 5); пока автономия не
-    включена (теневой режим), решение только записывается, а заказ остаётся вам (карточка заказа)."""
-    from core import decisions
+    """Покупатель молчит SILENT_BUYER_REFUND_H часов (раздел 5): возврат. Теневой режим / выше лимита —
+    решение записано, заказ остаётся вам (покупатель может вернуться и продолжить)."""
+    from core import refunds
     oid = e["order_id"]
     hours = int(ad_fsm.silent_after_sec() // 3600)
-    await decisions.decide(oid, "refund_silent_buyer", f"покупатель не прислал пост / не ответил «да» за {hours} ч")
+    what = "не ответил на предпросмотр" if _post(e).get("stage") == CONFIRM else "не прислал пост"
+    res = await refunds.refund(oid, e.get("acc", 0), e.get("price"), f"покупатель {what} за {hours} ч", "silent")
+    if res in (refunds.DONE, refunds.QUEUED):
+        await ad._send_to_buyer(e, f"Вы так и не прислали пост для рекламы, поэтому я отменил заказ и "
+                                   f"{'вернул деньги' if res == refunds.DONE else 'оформил возврат денег'} 🙏 "
+                                   "Если реклама снова понадобится — будем рады!", key=f"{oid}:refund-msg")
+        return
     async with _locks[oid]:
         cur = ad.get(oid)
         if not cur:
             return
         pc = _post(cur)
         if pc.get("stage") in (COLLECT, CONFIRM) and not pc.get("handoff"):
-            pc["handoff"] = "silent"
+            pc["handoff"] = "refund_owner" if res == refunds.OWNER else "silent"
             _save_post(oid, pc)
+
+
+async def _t_check_alive(e: dict, now: float) -> None:
+    """Раздел 5: пост удалён из канала раньше срока — публикуем заново на оставшийся срок, новая ссылка."""
+    oid, p = e["order_id"], _post(e)
+    gone = await _post_is_gone(p)
+    async with _locks[oid]:
+        cur = ad.get(oid)
+        pc = _post(cur) if cur else None
+        if pc is None or pc.get("stage") != PUBLISHED or pc.get("deleted"):
+            return
+        pc["alive_ts"] = now
+        if not gone or now >= float(pc.get("delete_at") or 0) - 600:
+            pc.pop("gone_suspect", None)
+            _save_post(oid, pc)
+            return
+        if not pc.get("gone_suspect"):
+            # Первый ответ «нет такого сообщения» — перепроверим через 5 минут, прежде чем публиковать снова
+            pc["gone_suspect"] = now
+            pc["alive_ts"] = now - ad_fsm.ALIVE_CHECK_SEC + 300
+            _save_post(oid, pc)
+            return
+        pc.pop("gone_suspect", None)
+        from core import decisions
+        decisions.log(oid, "republish_deleted", f"пост {pc.get('link')} пропал из канала до срока — публикую снова")
+        pc.update(stage=PUBLISHING, stage_ts=now, keep_deadline=True, republished=int(pc.get("republished", 0)) + 1)
+        _save_post(oid, pc)
+    logger.warning(f"ad_autopost: пост по заказу #{oid} пропал из канала до срока — публикую заново")
+    await _do_publish(oid)
+
+
+async def _post_is_gone(p: dict) -> bool:
+    """Есть ли пост в канале. Проверка без следов: правка кнопок на те же самые — «не изменено» значит пост на месте.
+    True — только если Telegram прямо ответил «нет такого сообщения»."""
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    ids = p.get("message_ids") or []
+    if not ids:
+        return False
+    buttons = split_buttons(post_text(p))[1]
+    markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, url=u)] for t, u in buttons]) \
+        if buttons else None
+    mid = ids[-1] if buttons else ids[0]
+    try:
+        await _bot().edit_message_reply_markup(chat_id=cfg().channel_id, message_id=mid, reply_markup=markup)
+        return False
+    except Exception as ex:
+        return "message to edit not found" in str(ex).lower()   # только однозначный ответ «удалено»
+
+
+async def _t_check_links(e: dict, now: float) -> None:
+    """Раз в 6 ч: куда теперь ведут ссылки опубликованного поста. Стали вести на мошенничество / вредоносное —
+    удаляем пост и объясняем покупателю; ссылка просто не открывается — строка в сводке."""
+    from core import decisions
+    from core import moderation as mod
+    oid = e["order_id"]
+    v, _notes = await mod.check_links(list(_post(e).get("links") or []))
+    async with _locks[oid]:
+        cur = ad.get(oid)
+        pc = _post(cur) if cur else None
+        if pc is None or pc.get("stage") != PUBLISHED or pc.get("deleted"):
+            return
+        pc["links_ts"] = now
+        _save_post(oid, pc)
+    if v is None:
+        return
+    if v.action == mod.REJECT:
+        decisions.log(oid, "links_turned_bad", f"ссылка в посте {pc.get('link', '')} теперь ведёт не туда: {v.reason} — удаляю")
+        ok, err = await delete_post(oid)
+        if not ok:
+            await _cleanup_retry(oid, "delete", err)
+        await ad._send_to_buyer(e, f"Ссылка в вашем посте теперь ведёт на запрещённый ресурс ({v.reason}), поэтому "
+                                   "пост пришлось удалить из канала 🙏", key=f"{oid}:links-bad")
+    elif not pc.get("links_warned"):
+        decisions.log(oid, "digest_link_broken", f"ссылка в посте {pc.get('link', '')}: {v.reason}")
+        async with _locks[oid]:
+            cur = ad.get(oid)
+            if cur:
+                pc = _post(cur)
+                pc["links_warned"] = True
+                _save_post(oid, pc)
+
+
+async def _t_confirm_remind(e: dict, now: float) -> None:
+    """Срок вышел, заказ не подтверждён: одно вежливое напоминание; дальше — строка в сводке (журнал решений)."""
+    from core import decisions
+    oid = e["order_id"]
+    async with _locks[oid]:
+        cur = ad.get(oid)
+        pc = _post(cur) if cur else None
+        if pc is None or pc.get("confirm_reminded"):
+            return
+        pc["confirm_reminded"] = True
+        _save_post(oid, pc)
+    await ad._send_to_buyer(e, "Здравствуйте! Срок размещения вашей рекламы закончился 🙂 Если всё понравилось — "
+                               "подтвердите, пожалуйста, заказ на FunPay. Спасибо!", key=f"{oid}:confirm-remind")
+    decisions.log(oid, "digest_unconfirmed",
+                  f"заказ не подтверждён после срока; текст для поддержки FunPay: «Заказ #{oid}: услуга оказана — "
+                  f"пост {pc.get('link', '')} размещён в канале на оплаченный срок и удалён по его окончании. "
+                  f"Покупатель не подтверждает заказ. Прошу подтвердить выполнение.»")
 
 
 async def _t_check_published(e: dict, now: float) -> None:
@@ -2143,12 +2559,34 @@ async def _t_cleanup(e: dict, now: float) -> None:
         ok, err = await delete_post(oid)
         if not ok:   # удалилось — видно в карточке; не удалилось — повторим сами
             await _cleanup_retry(oid, "delete", err)
+        elif ad_fsm._autonomy():
+            await _expiry_report(oid, p)
+
+
+async def _expiry_report(oid: str, p: dict) -> None:
+    """Срок закончился, пост удалён: покупателю — сколько пост простоял и (открытый канал) сколько просмотров."""
+    e = ad.get(oid)
+    if not e:
+        return
+    stood = max(0.0, time.time() - float(p.get("published_ts") or time.time()))
+    hours = int(round(stood / 3600))
+    views = None
+    if cfg().channel_username and p.get("message_ids"):
+        try:
+            from core import channel_probe
+            views = await channel_probe.views(cfg().channel_username, p["message_ids"][0])
+        except Exception:
+            views = None
+    text = (f"Срок размещения закончился: пост простоял в канале {ad_duration.human(hours, 'hour') if hours else 'меньше часа'}"
+            + (f" и набрал {views} просмотров" if views else "") + ", теперь удалён. Спасибо, что выбрали нас! 🙌")
+    await ad._send_to_buyer(e, text, key=f"{oid}:expiry-report")
 
 
 _TIMER_ACTIONS = {
     "publish": _t_publish, "publish_approved": _t_publish_approved, "start_if_free": _t_start_if_free,
     "remind": _t_remind, "silent_buyer": _t_silent_buyer, "check_published": _t_check_published,
-    "cleanup": _t_cleanup,
+    "cleanup": _t_cleanup, "check_alive": _t_check_alive, "confirm_remind": _t_confirm_remind,
+    "check_links": _t_check_links,
 }
 
 

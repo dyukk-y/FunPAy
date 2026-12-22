@@ -274,6 +274,13 @@ async def on_paid(order) -> None:
             except Exception as e:
                 logger.debug(f"ad_orders: детали заказа {order_id}: {e}")
         dur = ad_duration.detect(title, desc, params, cfg().default_hours or None)
+        if dur is None:
+            # Раздел 5: срока нет в лоте → DEFAULT_AD_HOURS (покупатель увидит срок в предпросмотре до публикации)
+            from config.settings import config_manager as _cm
+            from core import decisions
+            dflt = int(_cm.settings.autonomy.default_ad_hours or 0)
+            if dflt and await decisions.decide(order_id, "default_ad_hours", f"срок в лоте не найден — беру {dflt} ч"):
+                dur = ad_duration.detect(title, desc, params, dflt)
         e = update(order_id, acc=getattr(client, "index", 0), chat_id=chat_id or getattr(order, "chat_id", None),
                    buyer=buyer, lot=title, price=str(getattr(order, "price", "") or ""),
                    hours=dur.hours if dur else None, unit=dur.unit if dur else "",

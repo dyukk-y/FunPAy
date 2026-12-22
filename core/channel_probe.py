@@ -136,3 +136,16 @@ async def find_post(bot, channel_id, username: str, text: str, after_mid: Option
         except LookupError as e:
             logger.info(f"channel_probe: {e}")
     return None, False
+
+
+async def views(username: str, mid: int) -> Optional[str]:
+    """Просмотры поста открытого канала (как их показывает t.me, например «1.2K»). None — не узнали."""
+    from bs4 import BeautifulSoup
+    page = await asyncio.get_running_loop().run_in_executor(
+        None, _fetch, f"https://t.me/s/{username}?before={int(mid) + 1}")
+    if not page:
+        return None
+    soup = BeautifulSoup(page, "html.parser")
+    div = soup.select_one(f'div.tgme_widget_message[data-post="{username}/{int(mid)}"]')
+    v = div.select_one(".tgme_widget_message_views") if div else None
+    return v.get_text(strip=True) if v else None

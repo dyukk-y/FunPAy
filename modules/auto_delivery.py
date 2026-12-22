@@ -28,6 +28,7 @@ import io
 import json
 import os
 import random
+import re
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -497,37 +498,74 @@ async def handle_order_paid(order) -> None:
             await _deliver_locked(order, order_id, client, chat_id, lot_id, info, count, cfg)
 
 
+OUT_OF_STOCK_REFUNDED = "Извините, этот товар только что закончился 🙏 Я отменил заказ и вернул деньги."
+OUT_OF_STOCK_QUEUED = ("Извините, этот товар только что закончился 🙏 Я оформил возврат — деньги вернутся, "
+                       "как только FunPay его проведёт.")
+OUT_OF_STOCK_WAIT = "Извините, этот товар только что закончился 🙏 Продавец свяжется с вами в ближайшее время."
+
+
+def _out_of_stock_text(cfg, refund_status: str) -> str:
+    """Дефект 11: «деньги вернутся автоматически» — только если возврат действительно сделан/оформлен."""
+    from core import refunds
+    if refund_status == refunds.DONE or refund_status == refunds.ALREADY:
+        return OUT_OF_STOCK_REFUNDED
+    if refund_status == refunds.QUEUED:
+        return OUT_OF_STOCK_QUEUED
+    msg = cfg.out_of_stock_message or ""
+    if re.search(r"верн|возвра", msg, re.I):
+        return OUT_OF_STOCK_WAIT          # старый текст обещает возврат, а его не было — не обещаем
+    return msg or OUT_OF_STOCK_WAIT
+
+
 async def _deliver_locked(order, order_id, client, chat_id, lot_id, info, count, cfg) -> None:
-    """Выдача под блокировкой лота: ключи вычитаются, отправляются, заказ помечается выданным."""
+    """Выдача под блокировкой лота: ключи вычитаются, отправляются (через очередь — с повторами),
+    заказ помечается выданным."""
+    from core import actions, refunds
+    acc = getattr(client, "index", 0) or 0
+    key = f"{order_id}:deliver" if order_id else None
+    prev = actions.get(key) if key else None
+    if prev and prev["status"] in (actions.SENT, actions.PENDING, actions.UNKNOWN):
+        # Товар по этому заказу уже выдан или стоит в очереди на отправку — повторно ключи не тратим
+        if prev["status"] == actions.SENT and order_id:
+            _mark_delivered(order_id)
+        return
+
     # Формируем текст по типу (расходные типы вычитают ключи из файла)
     text, success, restore = await _build_delivery_text(lot_id, info, count)
 
-    loop = asyncio.get_event_loop()
-
     if not success:
-        # Ключи закончились — шлём out_of_stock + автодеактивация
-        await loop.run_in_executor(
-            None, client.send_message, chat_id, cfg.out_of_stock_message
-        )
-        logger.warning(f"auto_delivery: лот {lot_id} — ключи закончились")
+        # Ключи закончились: настоящий возврат (раздел 5), лот выключаем, покупателю — честный текст
+        logger.warning(f"auto_delivery: лот {lot_id} — ключи закончились (заказ #{order_id})")
+        res = refunds.SHADOW
+        if order_id:
+            price = getattr(order, "price", None) or getattr(order, "sum", None) or 0
+            res = await refunds.refund(order_id, acc, price, f"ключи лота {lot_id} закончились", "out_of_stock")
+        await actions.send_fp(acc, chat_id, _out_of_stock_text(cfg, res), raw=True,
+                              key=f"{order_id}:out-of-stock" if order_id else None, order_id=order_id or None,
+                              client=client)
         await event_bus.emit("delivery_out_of_stock", order)
-        if config_manager.settings.auto_activation.enabled:
-            try:
-                from modules.auto_deactivation import deactivate_lot
-                await deactivate_lot(lot_id, client=client)
-            except Exception as e:
-                logger.warning(f"auto-deactivate {lot_id}: {e}")
+        await _deactivate(lot_id, client)
         return
 
-    # Отправляем ДО пометки «выдано». send_message сам режет длинный текст
-    # по 20 строк и делает ретраи; в executor — чтобы ретраи не блокировали
-    # event loop (мы всё ещё под локом лота, гонок нет).
-    sent = await loop.run_in_executor(None, client.send_message, chat_id, text)
+    status = actions.FAILED
+    if key:
+        status = await actions.send_fp(acc, chat_id, text, raw=True, key=key, order_id=order_id, client=client)
+    else:
+        loop = asyncio.get_running_loop()
+        status = actions.SENT if await loop.run_in_executor(None, client.send_message, chat_id, text) else actions.FAILED
 
-    if not sent:
-        # Отправка не подтвердилась: возвращаем вычтенные ключи в файл
-        # и НЕ помечаем заказ выданным — повторное событие об оплате
-        # (или рестарт) попробует выдать снова.
+    if status == actions.PENDING or status == actions.UNKNOWN:
+        # FunPay сейчас не принял сообщение: товар уже «закреплён» за заказом и уйдёт из очереди сам
+        # (повторы с паузой до 72 ч, и после перезапуска). Ключи не возвращаем — иначе их выдадут дважды.
+        if order_id:
+            _mark_delivered(order_id)
+        logger.warning(f"auto_delivery: заказ #{order_id} — FunPay не принял сообщение, товар в очереди на отправку")
+        await _after_stock_change(lot_id, info, client)
+        return
+
+    if status != actions.SENT:
+        # Отправка не удалась окончательно: возвращаем вычтенные ключи в файл
+        # и НЕ помечаем заказ выданным — повторное событие об оплате (или рестарт) попробует выдать снова.
         if restore is not None:
             try:
                 restore()
@@ -560,9 +598,29 @@ async def _deliver_locked(order, order_id, client, chat_id, lot_id, info, count,
     logger.info(f"auto_delivery → лот {lot_id} ({info['type']}, {count} шт.)")
     audit(0, "AUTO_DELIVERY", data=f"lot={lot_id} type={info['type']} count={count} order={order_id}")
     await event_bus.emit("delivery_sent", order, text)
+    await _after_stock_change(lot_id, info, client)
 
+
+async def _after_stock_change(lot_id: str, info: dict, client) -> None:
+    # Раздел 5: последний ключ выдан — выключаем лот сразу, ДО следующей продажи (а не после неё)
+    if info.get("type") in ("file", "csv", "combined") and get_remaining_keys(lot_id) == 0:
+        await _deactivate(lot_id, client)
     # Проверка низкого остатка
     await _check_low_stock(lot_id, info)
+
+
+async def _deactivate(lot_id: str, client) -> None:
+    aa = config_manager.settings.auto_activation
+    autonomy = bool(config_manager.settings.autonomy.enabled)
+    if not (autonomy or (aa.enabled and aa.deactivate_on_zero_stock)):
+        return
+    try:
+        from modules.auto_deactivation import deactivate_lot
+        if await deactivate_lot(lot_id, client=client, force=autonomy):
+            from core import decisions
+            decisions.log(None, "lot_off_no_stock", f"лот {lot_id}: ключи закончились — лот выключен до пополнения")
+    except Exception as e:
+        logger.warning(f"auto-deactivate {lot_id}: {e}")
 
 
 async def _build_delivery_text(

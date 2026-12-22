@@ -38,8 +38,15 @@ def test_every_bot_state_has_exit(stage):
     assert t.at < NOW + 100 * 3600, stage
 
 
-def test_silent_buyer_has_exit_after_reminder():
-    e = entry(f.COLLECT, reminded=True)
+def test_silent_buyer_reminders_then_refund_decision():
+    """Раздел 5: напоминания (через remind_after_min, затем 12, 24, 48 ч), после 72 ч тишины — решение."""
+    e = entry(f.COLLECT)
+    log = []
+    for want in (None, 12, 24, 48):
+        t = f.timer(e, NOW)
+        assert t.action == "remind" and (want is None or t.at == NOW + want * 3600)
+        log.append(t.at)
+        e["post"]["remind_log"] = list(log)
     t = f.timer(e, NOW)
     assert t.action == "silent_buyer" and t.at == NOW + 72 * 3600
 

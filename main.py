@@ -555,6 +555,8 @@ def _main_safe() -> None:
                 _bg = [asyncio.create_task(branding.apply(bot)), asyncio.create_task(_ap.check_channel_on_start()),
                        asyncio.create_task(tg_backup.start())]
                 from core import actions as _actions
+                from core import refunds as _refunds  # noqa: F401 — исполнитель возвратов в очереди
+                from core import sales_ledger as _ledger  # noqa: F401 — учёт закрытых заказов для счётчика
                 _actions.start()   # очередь исходящих действий: повторы того, что не ушло (и после перезапуска)
             except Exception as e:
                 logger.debug(f"branding/channel: {e}")

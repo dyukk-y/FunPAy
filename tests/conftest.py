@@ -23,6 +23,19 @@ def _isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(state_db, "default_db", lambda: state_db.db_at(base))
     from modules import ad_fsm
     ad_fsm.bad_transitions.clear()
+    # Настройки: сохранение — во временную папку (тесты не должны менять data/config.json репозитория),
+    # автономия — по умолчанию выключена (теневой режим), если тест не включит её сам
+    from config.settings import AutonomySettings, config_manager
+    (tmp_path / "_cfg").mkdir()
+    monkeypatch.setattr(config_manager, "path", tmp_path / "_cfg" / "config.json")
+    monkeypatch.setattr(config_manager.settings, "autonomy", AutonomySettings())
+    # Проверка содержания: без сети (ссылки «открываются» как есть) и без ИИ (недоступен), если тест не решит иначе
+    from core import moderation
+
+    async def _no_ai(system, user):
+        return None
+    monkeypatch.setattr(moderation, "resolve", lambda url: (url, None, ""))
+    monkeypatch.setattr(moderation, "_ask_ai", _no_ai)
     yield
     state_db.close_all()
     # Автомат состояний: ни один сценарий не должен делать запрещённых переходов

@@ -54,9 +54,9 @@ TRANSITIONS: Dict[Optional[str], Set[str]] = {
     READY: {COLLECT, QUEUED, APPROVAL, PUBLISHING} | _HANDOFF,
     APPROVAL: {COLLECT, READY, QUEUED, PUBLISHING} | _HANDOFF,
     QUEUED: {COLLECT, READY, APPROVAL, PUBLISHING} | _HANDOFF,
-    PUBLISHING: {PUBLISHED, FAILED, COLLECT, MANUAL, CANCELLED, PAUSED},
+    PUBLISHING: {PUBLISHED, FAILED, COLLECT, CONFIRM, MANUAL, CANCELLED, PAUSED},   # CONFIRM — история → «пост или возврат?»
     FAILED: {PUBLISHING, COLLECT, QUEUED, APPROVAL} | _HANDOFF,
-    PUBLISHED: {CANCELLED},                   # только когда пост уже удалён (возврат после срока)
+    PUBLISHED: {CANCELLED, PUBLISHING},       # возврат (пост удалён) / пост пропал раньше срока → публикуем снова
     MANUAL: {COLLECT, PAUSED, CANCELLED},
     PAUSED: {PENDING, COLLECT, CONFIRM, READY, APPROVAL, QUEUED, FAILED, MANUAL, CANCELLED},
     CANCELLED: set(),
@@ -69,6 +69,10 @@ PENDING_CHECK_SEC = 30 * 60          # заказ ждёт предыдущий 
 RETRY_FAILED_SEC = 600               # первая повторная попытка публикации через 10 минут…
 RETRY_FAILED_MAX_SEC = 3600          # …дальше паузы растут до часа
 MAX_AUTO_RETRIES = 12                # ~10 часов попыток: переживаем долгий сбой Telegram (2 ч и больше)
+REMIND_LATER_H = (12, 24, 48)        # напоминания молчащему покупателю: первое — через remind_after_min, затем эти
+ALIVE_CHECK_SEC = 3600               # раз в час: пост на месте? (удалён раньше срока → публикуем снова)
+CONFIRM_REMIND_SEC = 24 * 3600       # срок вышел, заказ не подтверждён — одно напоминание через 24 ч
+LINKS_CHECK_SEC = 6 * 3600           # ссылки опубликованного поста — раз в 6 часов (куда ведут теперь)
 
 
 @dataclass
@@ -97,6 +101,35 @@ def _has_content(p: dict) -> bool:
     return bool([t for t in p.get("texts") or [] if t and t.strip()] or p.get("images"))
 
 
+def _autonomy() -> bool:
+    return bool(_cfg().autonomy.enabled)
+
+
+def reminders_sent(p: dict, since: float) -> int:
+    n = len([t for t in p.get("remind_log") or [] if t >= since])
+    return max(n, 1) if p.get("reminded") and n == 0 else n
+
+
+def quiet_since(e: dict) -> float:
+    p = e.get("post") or {}
+    return max(float(e.get("ts") or 0), float(p.get("stage_ts") or 0), float(p.get("last_content_ts") or 0))
+
+
+def _published_timers(e: dict) -> List[Timer]:
+    p = e.get("post") or {}
+    out = [Timer(at, "cleanup") for at in _cleanup_due(p)]
+    if _autonomy() and p.get("delete_at") and not p.get("deleted") and p.get("message_ids"):
+        out.append(Timer(float(p.get("alive_ts") or p.get("published_ts") or p.get("stage_ts") or 0) + ALIVE_CHECK_SEC,
+                         "check_alive"))
+    if (_autonomy() and p.get("links") and p.get("message_ids") and not p.get("deleted")
+            and any("t.me/" not in u and "telegram.me/" not in u for u in p["links"])):
+        out.append(Timer(float(p.get("links_ts") or p.get("published_ts") or 0) + LINKS_CHECK_SEC, "check_links"))
+    if (_autonomy() and p.get("deleted") and p.get("deleted_ts") and not p.get("confirm_reminded")
+            and e.get("status") != "confirmed"):
+        out.append(Timer(float(p["deleted_ts"]) + CONFIRM_REMIND_SEC, "confirm_remind"))
+    return out
+
+
 def owner(e: dict) -> str:
     p = e.get("post") or {}
     st = p.get("stage")
@@ -104,7 +137,7 @@ def owner(e: dict) -> str:
         return HUMAN
     if st == FAILED and int(p.get("retries", 0)) >= MAX_AUTO_RETRIES:
         return HUMAN                          # автоповторы закончились — вы получили сообщение
-    if st == PUBLISHED and not _cleanup_due(p):
+    if st == PUBLISHED and not _published_timers(e):
         return END                            # пост стоит бессрочно или уже удалён — заказ выполнен
     return OWNER.get(st, END)
 
@@ -129,14 +162,14 @@ def timer(e: dict, now: Optional[float] = None) -> Optional[Timer]:
     if st == PENDING:
         return Timer(ts + PENDING_CHECK_SEC, "start_if_free")
     if st in (COLLECT, CONFIRM):
-        if not p.get("reminded"):
-            remind = max(10, int(_cfg().ad_post.remind_after_min)) * 60
-            base = ts
-            if st == COLLECT and _has_content(p):
-                base = max(ts, p.get("last_content_ts", ts))
-            return Timer(base + remind, "remind")
-        quiet_since = max(float(e.get("ts") or 0), ts, float(p.get("last_content_ts") or 0))
-        return Timer(quiet_since + silent_after_sec(), "silent_buyer")
+        # Покупатель молчит: напоминания (через remind_after_min, затем 12, 24, 48 ч), потом решение «возврат»
+        quiet = quiet_since(e)
+        silent_at = quiet + silent_after_sec()
+        n = reminders_sent(p, quiet)
+        offsets = [max(10, int(_cfg().ad_post.remind_after_min)) * 60] + [h * 3600 for h in REMIND_LATER_H]
+        if n < len(offsets) and quiet + offsets[n] < silent_at:
+            return Timer(quiet + offsets[n], "remind")
+        return Timer(silent_at, "silent_buyer")
     if st == READY:
         return Timer(ts + READY_DELAY_SEC, "publish")
     if st == QUEUED:
@@ -146,8 +179,8 @@ def timer(e: dict, now: Optional[float] = None) -> Optional[Timer]:
     if st == PUBLISHING:
         return Timer(ts + PUBLISHING_CHECK_SEC, "check_published")
     if st == PUBLISHED:
-        due = _cleanup_due(p)
-        return Timer(min(due), "cleanup") if due else None     # нечего делать — заказ выполнен
+        due = _published_timers(e)
+        return min(due, key=lambda t: t.at) if due else None    # нечего делать — заказ выполнен
     return None
 
 

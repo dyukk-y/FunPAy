@@ -279,7 +279,7 @@ class AutoDeliverySettings(BaseModel):
     lots: Dict[str, dict] = Field(default_factory=dict)
     out_of_stock_message: str = (
         "К сожалению, товар временно закончился. "
-        "Деньги будут возвращены автоматически. Извините за неудобства!"
+        "Продавец свяжется с вами в ближайшее время. Извините за неудобства!"
     )
 
 
@@ -418,7 +418,8 @@ DEFAULT_COUNTER_TEMPLATE = (
 class LotCounterRule(BaseModel):
     """
     «Живой» счётчик в тексте лотов: раз в неделю ставит свежую дату/время
-    и прибавляет к числу случайное значение от inc_min до inc_max.
+    и прибавляет к числу реальное количество закрытых заказов (core/sales_ledger.py).
+    inc_min / inc_max больше не используются (оставлены для совместимости config.json).
     В шаблоне: {date} — дата ДД.ММ.ГГГГ, {time} — ЧЧ:ММ, {count} — число.
     """
     enabled: bool = True

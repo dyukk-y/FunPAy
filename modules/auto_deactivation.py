@@ -52,9 +52,10 @@ def _client_or_active(client=None, acc: int = -1):
     return accounts_manager.get(acc) or accounts_manager.active()
 
 
-async def deactivate_lot(lot_id: str, client=None) -> bool:
-    """Выключает лот через FunPayAPI (на аккаунте client) и запоминает его."""
-    if not config_manager.settings.auto_activation.enabled:
+async def deactivate_lot(lot_id: str, client=None, force: bool = False) -> bool:
+    """Выключает лот через FunPayAPI (на аккаунте client) и запоминает его.
+    force — выключить, даже если авто-деактивация выключена в настройках (автономный режим: ключи кончились)."""
+    if not (config_manager.settings.auto_activation.enabled or force):
         return False
     client = _client_or_active(client)
     if client.account is None:
@@ -127,7 +128,8 @@ class AutoRestore:
 
         while self._running:
             cfg = config_manager.settings.auto_restore
-            if cfg.enabled and accounts_manager.connected_clients():
+            on = cfg.enabled or config_manager.settings.autonomy.enabled   # пополнили ключи — лот снова в продаже
+            if on and accounts_manager.connected_clients():
                 for entry in _load():
                     if get_remaining_keys(entry["lot_id"]) > 0:
                         await activate_lot(entry["lot_id"])

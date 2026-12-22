@@ -42,19 +42,44 @@ def _truncate_review_text(text: str, max_chars: int = 999, max_lines: int = 10) 
     return truncated.strip()
 
 
+def ad_facts(order_id: str) -> str:
+    """Факты по заказу рекламы для ответа на плохой отзыв (без оценок и обещаний)."""
+    try:
+        from modules import ad_orders
+        e = ad_orders.get(order_id) or {}
+    except Exception:
+        return ""
+    p = e.get("post") or {}
+    if not p.get("published_ts") or not p.get("link"):
+        return ""
+    import time as _t
+    when = _t.strftime("%d.%m.%Y %H:%M", _t.gmtime(float(p["published_ts"]) + 3 * 3600))
+    stood = ""
+    if p.get("deleted_ts"):
+        stood = f" и простоял {max(1, round((float(p['deleted_ts']) - float(p['published_ts'])) / 3600))} ч"
+    return f"Пост по заказу был опубликован в канале {when} МСК{stood}."
+
+
 @event_bus.on(Event.NEW_REVIEW)
 async def handle_review(review) -> None:
     cfg = config_manager.settings.auto_review_reply
-    if not cfg.enabled:
-        return
-
     stars    = int(getattr(review, "stars", 0) or 0)
     order_id = str(getattr(review, "order_id", None) or getattr(review, "id", "") or "")
+    autonomy_bad = bool(config_manager.settings.autonomy.enabled) and 1 <= stars <= 3
+    if not cfg.enabled and not autonomy_bad:
+        return
     if not (1 <= stars <= 5) or not order_id:
         return
 
     text = {1: cfg.reply_1, 2: cfg.reply_2, 3: cfg.reply_3,
             4: cfg.reply_4, 5: cfg.reply_5}[stars]
+    if autonomy_bad:
+        # Раздел 5: плохой отзыв — вежливый ответ по фактам, без возврата; строка в сводку
+        facts = ad_facts(order_id)
+        text = ("Спасибо за отзыв. " + (facts + " " if facts else "")
+                + "Жаль, что остались недовольны — напишите нам в чат, обязательно разберёмся.")
+        from core import decisions
+        decisions.log(order_id, "digest_bad_review", f"{stars}★: {(getattr(review, 'text', '') or '')[:200]}")
     if not text:
         return
 
