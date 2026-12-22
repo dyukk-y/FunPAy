@@ -845,12 +845,19 @@ class FunPayClient:
             except Exception as e:
                 err_str = str(e)
                 err_type = type(e).__name__
-                # Запрос ушёл, но ответ не дождались — сообщение скорее всего
-                # доставлено. Повтор отправил бы покупателю дубль.
-                if "ReadTimeout" in err_type or "Read timed out" in err_str:
-                    self._register_outgoing(cid, text)
-                    logger.warning(f"send_message({cid}): FunPay не ответил вовремя — считаю отправленным, без повтора")
-                    return True
+                # Запрос ушёл, но ответ не дождались: дошло ли сообщение — НЕИЗВЕСТНО.
+                # Не гадаем: смотрим историю чата. Есть — готово (без дубля), нет — повторяем.
+                if self._ambiguous_send_error(err_type, err_str):
+                    seen = self._delivered_per_history(cid, text)
+                    if seen is True:
+                        self._register_outgoing(cid, text)
+                        logger.warning(f"send_message({cid}): FunPay не ответил вовремя, но сообщение есть в чате — "
+                                       "без повтора")
+                        return True
+                    logger.warning(f"send_message({cid}): FunPay не ответил вовремя, сообщения в чате "
+                                   f"{'нет' if seen is False else 'проверить не удалось'} — повторяю")
+                    last_err = f"{err_type} (статус неизвестен)"
+                    continue
 
                 # Тихие коды — обычное состояние, не пишем WARNING
                 if any(k in err_str for k in (
@@ -867,6 +874,44 @@ class FunPayClient:
 
         logger.warning(f"send_message({cid}): не доставлено после {attempts} попыток: {last_err}")
         return False
+
+    @staticmethod
+    def _ambiguous_send_error(err_type: str, err_str: str) -> bool:
+        """Запрос мог дойти до FunPay, но ответа нет: доставку надо проверить, а не предполагать."""
+        markers = ("ReadTimeout", "Read timed out", "RemoteDisconnected", "Connection aborted",
+                   "ChunkedEncodingError", "IncompleteRead")
+        return any(m in err_type or m in err_str for m in markers)
+
+    @staticmethod
+    def _norm_text(t: Optional[str]) -> str:
+        import re as _re
+        return _re.sub(r"\s+", " ", (t or "").replace("\u2061", "").replace("\u2064", "")).strip()
+
+    def _delivered_per_history(self, cid, text: str, tail: int = 6) -> Optional[bool]:
+        """
+        Есть ли это сообщение (от нас) среди последних сообщений чата.
+        True — есть, False — нет, None — историю получить не удалось.
+        """
+        import time as _t
+        want = self._norm_text(text)
+        own = getattr(self.account, "id", None)
+        for pause in (2, 5, 10):
+            _t.sleep(pause)
+            try:
+                hist = self.account.get_chats_histories({cid: None})
+                msgs = hist.get(cid)
+                if msgs is None and len(hist) == 1:          # «users-…» FunPay вернул под числовым id
+                    msgs = next(iter(hist.values()))
+            except Exception as e:
+                logger.debug(f"send_message({cid}): история для проверки не получена: {e}")
+                continue
+            if not msgs:
+                continue
+            for m in list(msgs)[-tail:]:
+                if (own is None or getattr(m, "author_id", None) == own) and self._norm_text(getattr(m, "text", "")) == want:
+                    return True
+            return False
+        return None
 
     def get_chat_name(self, chat_id) -> Optional[str]:
         """Возвращает имя чата из кэша аккаунта."""
