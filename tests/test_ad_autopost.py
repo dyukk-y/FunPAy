@@ -37,20 +37,26 @@ class FakeBot:
             return NS(status="member")
         return NS(status="administrator", can_post_messages=True, can_edit_messages=True, can_delete_messages=True)
 
-    def _msg(self, chat_id=CHANNEL):
-        return NS(message_id=next(self._mids.setdefault(chat_id, itertools.count(10))))
+    def _msg(self, chat_id=CHANNEL, text=None):
+        m = NS(message_id=next(self._mids.setdefault(chat_id, itertools.count(10))))
+        if chat_id == CHANNEL:
+            self.stored = getattr(self, "stored", {})
+            self.stored[m.message_id] = text or ""       # что лежит в канале (для проверки после сбоя)
+        return m
 
     async def send_message(self, chat_id, text, **kw):
+        if chat_id == CHANNEL:
+            self._maybe_fail("post")
         self.calls.append(("send_message", chat_id, text, kw))
-        return self._msg(chat_id)
+        return self._msg(chat_id, text)
 
     async def send_photo(self, chat_id, photo, caption=None, **kw):
         self.calls.append(("send_photo", chat_id, caption, kw))
-        return self._msg(chat_id)
+        return self._msg(chat_id, caption)
 
     async def send_media_group(self, chat_id, media, **kw):
         self.calls.append(("send_media_group", chat_id, [(m.caption) for m in media], kw))
-        return [self._msg(chat_id) for _ in media]
+        return [self._msg(chat_id, m.caption) for m in media]
 
     async def edit_message_text(self, text=None, chat_id=None, message_id=None, **kw):
         self.calls.append(("edit", chat_id, text, kw))
@@ -71,6 +77,14 @@ class FakeBot:
         self.calls.append(("unpin", chat_id, message_id))
 
     async def forward_message(self, chat_id, from_chat_id, message_id, **kw):
+        if from_chat_id == CHANNEL:                     # проверка канала после сбоя: пересылка в служебный чат
+            stored = getattr(self, "stored", {})
+            if message_id not in stored:
+                raise RuntimeError("Telegram server says - Bad Request: message to forward not found")
+            self.calls.append(("probe", chat_id, from_chat_id, message_id))
+            m = self._msg(chat_id)
+            m.text = stored[message_id]
+            return m
         if getattr(self, "forward_fails", False):
             raise RuntimeError("Bad Request: message can't be forwarded")
         self._maybe_fail("forward")
@@ -832,20 +846,92 @@ def test_buyer_text_is_not_executed_as_variables(env):
     assert "Скидка $sleep=5 только сегодня, пишите $username в лс" in fp_texts(env)[-1]
 
 
-def test_interrupted_publish_is_not_repeated_blindly(env):
-    """Перезапуск посреди публикации: пост мог выйти — бот не публикует второй раз сам, а спрашивает вас."""
+def _crash_during(env, monkeypatch, fn_name):
+    """Имитация kill -9: функция обрывает работу (процесс «умер»), запись заказа остаётся как была."""
+    real = getattr(env.ap, fn_name)
+
+    async def die(*a, **kw):
+        if fn_name == "_after_published":
+            raise asyncio.CancelledError()            # пост уже в канале, а записать не успели
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(env.ap, fn_name, die)
+    return lambda: monkeypatch.setattr(env.ap, fn_name, real)
+
+
+def _publish_one(env, oid, text):
+    env.pay(oid, "Пост 24ч")
+    env.buyer(text); env.buyer("готово"); env.buyer("да")
+
+
+def test_interrupted_publish_post_missing_publishes_once(env, monkeypatch):
+    """Дефект 9: бот упал ДО отправки поста — после запуска сам видит, что поста нет, и публикует (один раз)."""
+    _publish_one(env, "BASE0001", "Первый пост в канале, чтобы бот знал номер последнего сообщения")
+    restore = _crash_during(env, monkeypatch, "_send_post")
     env.pay("HALT0001", "Пост 24ч")
     env.buyer("Текст рекламы, достаточно длинный, чтобы быть постом"); env.buyer("готово")
-    p = env.ad.get("HALT0001")["post"]
-    p.update(stage=env.ap.PUBLISHING, stage_ts=env.clock["t"])
-    env.ap._save_post("HALT0001", p)
+    try:
+        env.buyer("да")
+    except asyncio.CancelledError:
+        pass
+    restore()
+    assert env.ad.get("HALT0001")["post"]["stage"] == env.ap.PUBLISHING
     env.clock["t"] += 700
     env.run(env.ap._tick())
-    env.clock["t"] += 3600
     env.run(env.ap._tick())
-    assert env.bot.channel_posts() == []
-    assert env.ad.get("HALT0001")["post"]["stage"] == env.ap.FAILED
-    assert "прервалась" in env.admin[-1]
+    posts = [c for c in env.bot.channel_posts() if "Текст рекламы" in (c[2] or "")]
+    assert len(posts) == 1
+    assert env.ad.get("HALT0001")["post"]["stage"] == env.ap.PUBLISHED
+    assert any("t.me/" in t for t in fp_texts(env)[-3:])
+    assert not any("прервалась" in a for a in env.admin)          # вас не дёргаем
+
+
+def test_interrupted_publish_post_already_out_is_not_repeated(env, monkeypatch):
+    """Дефект 9: бот упал ПОСЛЕ отправки, но до записи — пост уже в канале: второй не публикуем,
+    покупателю уходит ссылка на найденный пост."""
+    _publish_one(env, "BASE0002", "Первый пост в канале, чтобы бот знал номер последнего сообщения")
+    restore = _crash_during(env, monkeypatch, "_after_published")
+    env.pay("HALT0002", "Пост 24ч")
+    env.buyer("Реклама магазина котиков, лучшие котики тут"); env.buyer("готово")
+    try:
+        env.buyer("да")
+    except asyncio.CancelledError:
+        pass
+    restore()
+    posts = [c for c in env.bot.channel_posts() if "котиков" in (c[2] or "")]
+    assert len(posts) == 1 and env.ad.get("HALT0002")["post"]["stage"] == env.ap.PUBLISHING
+    env.clock["t"] += 700
+    env.run(env.ap._tick())
+    env.run(env.ap._tick())
+    assert len([c for c in env.bot.channel_posts() if "котиков" in (c[2] or "")]) == 1
+    p = env.ad.get("HALT0002")["post"]
+    assert p["stage"] == env.ap.PUBLISHED and p["message_ids"] == [11]
+    assert p["link"].endswith("/11") and any(p["link"] in t for t in fp_texts(env))
+    assert not any(c[0] == "probe" and c[1] == CHANNEL for c in env.bot.calls)
+
+
+def test_interrupted_publish_found_on_public_page(env, monkeypatch):
+    """Открытый канал: пост ищется на странице t.me/s/<канал>."""
+    from core import channel_probe
+
+    async def public_chat(chat_id):
+        return NS(id=chat_id, username="mychan", title="Мой канал")
+    monkeypatch.setattr(env.bot, "get_chat", public_chat)
+    restore = _crash_during(env, monkeypatch, "_after_published")
+    env.pay("HALT0003", "Пост 24ч")
+    env.buyer("Магазин скинов для игр, скидки каждый день"); env.buyer("готово")
+    try:
+        env.buyer("да")
+    except asyncio.CancelledError:
+        pass
+    restore()
+    page = ('<div class="tgme_widget_message" data-post="mychan/10"><div class="tgme_widget_message_text">'
+            'Магазин скинов для <b>игр</b>, скидки каждый день</div><time datetime="2030-01-01T00:00:00+00:00"></time></div>')
+    monkeypatch.setattr(channel_probe, "_fetch", lambda url: page)
+    env.clock["t"] += 700
+    env.run(env.ap._tick())
+    p = env.ad.get("HALT0003")["post"]
+    assert p["stage"] == env.ap.PUBLISHED and p["link"] == "https://t.me/mychan/10"
+    assert len(env.bot.channel_posts()) == 1
 
 
 def test_messages_in_queue_reach_you(env):
@@ -947,6 +1033,8 @@ def test_repost_request_words_after_link_mean_repost(env):
 
 
 def test_reschedule_while_queued(env):
+    from datetime import datetime
+    env.clock["t"] = datetime(2026, 11, 27, 14, 0, tzinfo=env.ap.MSK).timestamp()   # не зависеть от времени запуска
     env.pay("TALK0005", "Пост 24ч")
     env.buyer("Канал о путешествиях ✈️ Подпишись: @travel"); env.buyer("завтра в 12:00")
     env.buyer("готово"); env.buyer("да")
@@ -1129,3 +1217,70 @@ def test_link_reaches_buyer_after_funpay_outage_exactly_once(env, monkeypatch):
     env.run(actions.process_due())
     env.run(env.ad.attach_link("OUTG0001", env.ad.get("OUTG0001")["link"]))   # повторная попытка — без дубля
     assert sum("t.me/" in t for t in fp_texts(env)) == 1
+
+
+
+def test_telegram_down_two_hours_post_still_published(env, monkeypatch):
+    """Telegram недоступен 2 часа: бот повторяет сам (паузы растут), пост выходит, вас не дёргаем."""
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(d=0, *a, **kw):
+        await real_sleep(0)
+    monkeypatch.setattr(env.ap.asyncio, "sleep", fast_sleep)
+    env.pay("TGDOWN01", "Пост 24ч")
+    env.buyer("Текст рекламы, достаточно длинный, чтобы быть постом"); env.buyer("готово")
+    env.bot.fail_ops = {"post": 10 ** 6}
+    env.buyer("да")
+    start = env.clock["t"]
+    while env.clock["t"] - start < 2 * 3600:
+        env.clock["t"] += 300
+        env.run(env.ap._tick())
+    assert env.bot.channel_posts() == [] and env.ad.get("TGDOWN01")["post"]["stage"] == env.ap.FAILED
+    env.bot.fail_ops = {}
+    for _ in range(14):
+        env.clock["t"] += 300
+        env.run(env.ap._tick())
+    assert len(env.bot.channel_posts()) == 1
+    assert env.ad.get("TGDOWN01")["post"]["stage"] == env.ap.PUBLISHED
+    assert not any("не опубликован" in a for a in env.admin)
+    assert sum("задерживается" in t for t in fp_texts(env)) == 1       # покупателю — один раз
+
+
+def test_silent_buyer_decision_is_recorded(env):
+    """Покупатель молчит 72 ч: решение «возврат» записано; пока автономия не включена — заказ остаётся вам."""
+    from core import decisions
+    env.pay("SILENT01", "Пост 24ч")
+    for _ in range(4):
+        env.clock["t"] += 24 * 3600
+        env.run(env.ap._tick())
+    reminders = [t for t in fp_texts(env) if "Напоминаю" in t]
+    assert len(reminders) == 1
+    rows = decisions.recent()
+    assert rows and rows[0]["kind"] == "refund_silent_buyer" and rows[0]["mode"] == "shadow"
+    p = env.ad.get("SILENT01")["post"]
+    assert p["handoff"] == "silent" and p["stage"] == env.ap.COLLECT
+    env.clock["t"] += 24 * 3600
+    env.run(env.ap._tick())
+    assert len(decisions.recent()) == 1                                 # решение — один раз
+    env.buyer("Ой, извините, вот текст поста для рекламы канала")      # покупатель вернулся — работаем дальше
+    env.buyer("готово")
+    assert env.ad.get("SILENT01")["post"]["stage"] == env.ap.CONFIRM
+
+
+def test_pending_order_starts_when_previous_is_cancelled(env):
+    """Второй заказ ждал первый, а первый вернули — второй не зависает."""
+    env.pay("PEND0001", "Пост 24ч")
+    env.pay("PEND0002", "Пост 24ч")
+    assert env.ad.get("PEND0002")["post"]["stage"] == env.ap.PENDING
+    env.run(env.ap.cancel_order("PEND0001"))
+    assert env.ad.get("PEND0002")["post"]["stage"] == env.ap.COLLECT
+    # и если отмена прошла мимо (например, при выключенном боте) — таймер автомата сам начнёт заказ
+    env.pay("PEND0003", "Пост 24ч")
+    assert env.ad.get("PEND0003")["post"]["stage"] == env.ap.PENDING
+    e1 = env.ad.get("PEND0002")
+    p1 = e1["post"]
+    p1.update(stage=env.ap.CANCELLED)
+    env.ad.update("PEND0002", post=p1)                                  # «тихая» отмена, без события
+    env.clock["t"] += 31 * 60
+    env.run(env.ap._tick())
+    assert env.ad.get("PEND0003")["post"]["stage"] == env.ap.COLLECT

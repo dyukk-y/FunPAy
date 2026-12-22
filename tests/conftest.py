@@ -21,5 +21,10 @@ def _isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(orx, "_PAID_DONE_PATH", base / "paid_replied.json")
     monkeypatch.setattr(dl, "DELIVERED_ORDERS_PATH", base / "delivered_orders.json")
     monkeypatch.setattr(state_db, "default_db", lambda: state_db.db_at(base))
+    from modules import ad_fsm
+    ad_fsm.bad_transitions.clear()
     yield
     state_db.close_all()
+    # Автомат состояний: ни один сценарий не должен делать запрещённых переходов
+    bad, ad_fsm.bad_transitions[:] = list(ad_fsm.bad_transitions), []
+    assert not bad, f"недопустимые переходы состояний заказа: {bad}"

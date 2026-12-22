@@ -174,6 +174,30 @@ def apply_env_overrides(logger=None) -> bool:
         s.update.repo = repo
         changed = True
 
+    # Автономная работа (решения владельца): новое значение переменной главнее меню
+    au = s.autonomy
+    for var, field, kind in (("REFUND_AUTO", "refund_auto", bool), ("REFUND_MAX_ORDER_RUB", "refund_max_order_rub", int),
+                             ("REFUND_MAX_DAY_RUB", "refund_max_day_rub", int),
+                             ("SILENT_BUYER_REFUND_H", "silent_buyer_refund_h", int),
+                             ("DEFAULT_AD_HOURS", "default_ad_hours", int), ("AI_PROVIDER", "ai_provider", str),
+                             ("SHADOW_DAYS", "shadow_days", int), ("DIGEST_AT", "digest_at", str)):
+        raw = _env(var)
+        if not fresh(var, raw):
+            continue
+        try:
+            if kind is bool:
+                val = raw.lower() in ("1", "yes", "true", "да", "on", "y")
+            elif kind is int:
+                val = max(0, int(float(raw)))
+            else:
+                val = raw
+        except ValueError:
+            log(f"[env] {var}={raw!r} не похоже на {'число' if kind is int else 'значение'} — пропускаю")
+            continue
+        setattr(au, field, val)
+        log(f"[env] {var} → {val}")
+        changed = True
+
     if changed:
         config_manager.save()
     return changed

@@ -474,6 +474,25 @@ class SalesBrainSettings(BaseModel):
     last_import: str = ""
 
 
+class AutonomySettings(BaseModel):
+    """
+    Автономная работа (решения владельца из задания, раздел 2). Значения по умолчанию выбраны владельцем;
+    каждое можно задать переменной окружения с тем же именем (REFUND_AUTO, SILENT_BUYER_REFUND_H …).
+    Пока enabled=False, новые самостоятельные решения (возвраты и т.п.) только записываются в журнал
+    решений, а заказ ведётся прежним путём (теневой режим, этап 5 задания).
+    """
+    enabled: bool = False                 # «Включить» — бот сам исполняет решения (после теневого режима)
+    refund_auto: bool = True              # REFUND_AUTO — бот сам делает возврат в случаях из раздела 5
+    refund_max_order_rub: int = 1000      # REFUND_MAX_ORDER_RUB — выше — спрашивает владельца
+    refund_max_day_rub: int = 3000        # REFUND_MAX_DAY_RUB
+    silent_buyer_refund_h: int = 72       # SILENT_BUYER_REFUND_H — покупатель не прислал пост за N ч → возврат
+    default_ad_hours: int = 24            # DEFAULT_AD_HOURS — срок, если в лоте не указан
+    ai_provider: str = ""                 # AI_PROVIDER — пусто: из settings.ai
+    shadow_days: int = 3                  # SHADOW_DAYS — сколько дней решения только записываются
+    digest_at: str = "10:00"              # DIGEST_AT — ежедневная сводка (МСК)
+    shadow_started: str = ""              # когда начался теневой режим (ISO-дата)
+
+
 class Settings(BaseModel):
     """Корневая модель всех настроек бота."""
     version: str = "1.2.1"
@@ -524,6 +543,7 @@ class Settings(BaseModel):
     order_paid_reply: OrderPaidReplySettings = Field(default_factory=OrderPaidReplySettings)
     ad_flow: AdFlowSettings = Field(default_factory=AdFlowSettings)
     ad_post: AdPostSettings = Field(default_factory=AdPostSettings)
+    autonomy: AutonomySettings = Field(default_factory=AutonomySettings)
     env_applied: Dict[str, str] = Field(default_factory=dict)  # отпечатки применённых ENV (см. utils/env_config.py)
 
 

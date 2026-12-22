@@ -44,18 +44,9 @@ from utils.logger import logger
 MSK = timezone(timedelta(hours=3))
 
 # Этапы поста
-PENDING = "pending"        # в этом чате сначала публикуется предыдущий заказ
-COLLECT = "collect"        # ждём текст/фото
-CONFIRM = "confirm"        # показали предпросмотр, ждём «да»
-READY = "ready"            # покупатель сказал «да» — ставим в очередь / публикуем
-APPROVAL = "approval"      # ждём вашего «✅ Опубликовать» (если включена проверка)
-QUEUED = "queued"          # ждёт своего времени (топ другого поста / тихие часы)
-PUBLISHING = "publishing"
-PUBLISHED = "published"
-FAILED = "failed"
-MANUAL = "manual"          # вы публикуете сами и присылаете ссылку
-PAUSED = "paused"          # покупатель просит отменить заказ — ничего не публикуем, пока вы не решите
-CANCELLED = "cancelled"    # возврат денег — публикации не будет
+from modules import ad_fsm
+from modules.ad_fsm import (APPROVAL, CANCELLED, COLLECT, CONFIRM, FAILED, MANUAL, MAX_AUTO_RETRIES,  # noqa: F401
+                            PAUSED, PENDING, PUBLISHED, PUBLISHING, QUEUED, READY, RETRY_FAILED_SEC)
 ACTIVE_BUYER_STAGES = (COLLECT, CONFIRM)
 NEVER_PUBLISH = (PENDING, PAUSED, CANCELLED, MANUAL, PUBLISHING, PUBLISHED)
 AUTO_PUBLISH_STAGES = (READY, QUEUED, APPROVAL, FAILED)   # покупатель уже сказал «да»
@@ -63,8 +54,6 @@ AUTO_PUBLISH_STAGES = (READY, QUEUED, APPROVAL, FAILED)   # покупатель
 MAX_IMAGES = 10
 MAX_TEXT = 4096
 MAX_CAPTION = 1024
-RETRY_FAILED_SEC = 600
-MAX_AUTO_RETRIES = 6           # 6 попыток раз в 10 минут — переживаем недолгий сбой Telegram
 PHOTO_ROUNDS = 3               # столько раз пробуем скачать фото (раз в 10 минут), потом просим прислать заново
 CLEANUP_GIVE_UP_SEC = 72 * 3600   # удаление/открепление по сроку повторяем до 72 ч
 
@@ -197,7 +186,11 @@ def _post(e: dict) -> dict:
 
 
 def _save_post(order_id: str, p: dict, **extra) -> Optional[dict]:
-    return ad.update(order_id, post=p, **extra)
+    before = ad.get(order_id)
+    prev = ((before or {}).get("post") or {}).get("stage") if before else None
+    e = ad.update(order_id, post=p, **extra)
+    ad_fsm.on_saved(order_id, prev, e)        # проверка перехода, журнал, таймер в таблице orders
+    return e
 
 
 def post_text(p: dict) -> str:
@@ -1517,7 +1510,7 @@ async def _do_publish(order_id: str) -> None:
         return
     ok, ch_msg = await channel_status(force=True)
     if not ok:
-        await _fail(order_id, ch_msg)
+        await _fail(order_id, ch_msg, rights=True)
         return
     if p.get("kind") == "repost":
         await _publish_repost(order_id)
@@ -1535,6 +1528,16 @@ async def _do_publish(order_id: str) -> None:
         await _photo_problem(order_id, failed, permanent)
         return
     text = _final_text(p)
+    # 🔐 Намерение до отправки (дефект 9): упадём между «Telegram принял» и «записали» — после запуска
+    # бот найдёт пост в канале по тексту и последнему известному номеру сообщения, а не опубликует второй раз
+    async with _locks[order_id]:
+        cur = ad.get(order_id)
+        pc = _post(cur) if cur else None
+        if pc is None or pc.get("stage") != PUBLISHING:
+            return
+        pc["publish_intent"] = {"ts": time.time(), "last_mid": _channel_last_mid(), "text": text[:1000],
+                                "layout": _layout(text, len(images), bool(split_buttons(post_text(p))[1]))}
+        _save_post(order_id, pc)
     from aiogram.exceptions import TelegramRetryAfter
     ids, last_err = None, ""
     for attempt in range(3):
@@ -1597,6 +1600,8 @@ async def _after_published(order_id: str, ids: List[int], lost: int = 0, notes: 
     now = time.time()
     d = _duration(e)
     link = link_for(ids[0])
+    _remember_channel_mid(max(ids))
+    p.pop("publish_intent", None)
     p.update(stage=PUBLISHED, message_ids=ids, link=link, published_ts=now, stage_ts=now, retries=0, photo_fail=0,
              top_until=now + (d.top_hours * 3600 if d and d.top_hours else 0))
     if d and not d.forever and d.hours > 0 and cfg().delete_after_expiry:
@@ -1737,7 +1742,82 @@ async def _send_images_to_admins(urls: List[str], acc=None) -> None:
                 logger.debug(f"ad_autopost: картинка админу {uid}: {ex}")
 
 
-async def _fail(order_id: str, reason: str) -> None:
+def _channel_last_mid() -> Optional[int]:
+    try:
+        v = ad._store().db().kv_get(f"channel_last_mid:{cfg().channel_id}")
+        return int(v) if v else None
+    except Exception:
+        return None
+
+
+def _remember_channel_mid(mid: int) -> None:
+    try:
+        cur = _channel_last_mid() or 0
+        if mid > cur:
+            ad._store().db().kv_set(f"channel_last_mid:{cfg().channel_id}", int(mid))
+    except Exception as ex:
+        logger.debug(f"ad_autopost: номер сообщения канала: {ex}")
+
+
+def _layout(text: str, n_images: int, buttons: bool) -> Tuple[int, int]:
+    """Как _send_post разложит пост: (сколько сообщений, в каком из них текст)."""
+    if n_images == 0:
+        return 1, 0
+    if n_images == 1:
+        return 1, 0                          # фото с подписью или превью-фото над текстом
+    caption_fits = len(text) <= MAX_CAPTION and not buttons
+    if caption_fits:
+        return n_images + (1 if buttons else 0), 0
+    return n_images + 1, n_images            # альбом, затем текст (с кнопками)
+
+
+async def recover_publishing(order_id: str, now: Optional[float] = None) -> None:
+    """Дефект 9: бот перезапустился посреди публикации. Вышел пост — продолжаем с его ссылкой;
+    не вышел — публикуем; проверить нельзя — публикуем и пишем в журнал решений."""
+    from core import channel_probe, decisions
+    now = time.time() if now is None else now
+    async with _locks[order_id]:
+        e = ad.get(order_id)
+        p = _post(e) if e else None
+        if p is None or p.get("stage") != PUBLISHING or now - p.get("stage_ts", now) <= ad_fsm.PUBLISHING_CHECK_SEC:
+            return
+        intent = p.get("publish_intent") or {}
+    text = intent.get("text") or (_final_text(p) if p.get("kind") != "repost" else "")
+    from config.settings import config_manager
+    admins = config_manager.settings.telegram.admin_ids
+    admin = int(admins[0]) if admins else None      # служебный чат для проверки закрытого канала
+    mid, checked = None, False
+    if intent:
+        try:
+            mid, checked = await channel_probe.find_post(_bot(), cfg().channel_id, cfg().channel_username or "",
+                                                         text, intent.get("last_mid"), intent.get("ts"), admin)
+        except Exception as ex:
+            logger.warning(f"ad_autopost: проверка канала #{order_id}: {ex}")
+    if mid:
+        n, at = tuple(intent.get("layout") or (1, 0))
+        ids = [mid - at + i for i in range(n)]
+        decisions.log(order_id, "publish_recovered", f"пост найден в канале после перезапуска: сообщение {mid}")
+        logger.info(f"ad_autopost: #{order_id} — пост уже в канале ({mid}), продолжаю с этой ссылкой")
+        await _after_published(order_id, ids)
+        return
+    why = "поста в канале нет" if checked else "проверить канал не удалось"
+    decisions.log(order_id, "republish_after_crash" if checked else "republish_unverified",
+                  f"публикация прервалась (перезапуск бота), {why} — публикую")
+    async with _locks[order_id]:
+        cur = ad.get(order_id)
+        pc = _post(cur) if cur else None
+        if pc is None or pc.get("stage") != PUBLISHING:
+            return
+        pc.pop("publish_intent", None)
+        pc.update(stage=FAILED, stage_ts=now, fail_reason=f"публикация прервалась (перезапуск бота), {why}")
+        _save_post(order_id, pc)
+    logger.info(f"ad_autopost: #{order_id} — {why}, публикую")
+    _spawn(request_publish(order_id, approved=True))
+
+
+async def _fail(order_id: str, reason: str, rights: bool = False) -> None:
+    """Публикация не удалась: повтор с растущей паузой (10 мин → 1 ч, ~10 ч). Вас беспокоим только
+    если бот потерял права в канале (rights=True) или автоповторы закончились."""
     e = ad.get(order_id)
     if not e:
         return
@@ -1753,9 +1833,17 @@ async def _fail(order_id: str, reason: str) -> None:
         _save_post(order_id, p)
         await ad._send_to_buyer(e, "Публикация немного задерживается — опубликую в ближайшее время и сразу "
                                    "пришлю ссылку 🙏")
-    await _notify_admin(f"❌ <b>Пост по заказу #{order_id} не опубликован</b>\n{html.escape(reason)}\n\n"
-                        f"{'Попробую ещё раз через 10 минут.' if p['retries'] < MAX_AUTO_RETRIES else 'Автоповторы закончились.'}",
-                        _kb_failed(order_id))
+    last = p["retries"] >= MAX_AUTO_RETRIES
+    if rights and p.get("rights_told"):
+        rights = False                       # про права уже сказали — повторно не беспокоим
+    if rights or last:
+        if rights:
+            p["rights_told"] = True
+            _save_post(order_id, p)
+        nxt = int(ad_fsm.failed_pause(p["retries"]) // 60)
+        await _notify_admin(f"❌ <b>Пост по заказу #{order_id} не опубликован</b>\n{html.escape(reason)}\n\n"
+                            f"{'Автоповторы закончились.' if last else f'Попробую ещё раз через {nxt} мин.'}",
+                            _kb_failed(order_id))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1888,6 +1976,9 @@ async def reset(order_id: str, tell_buyer: bool = True) -> None:
     if not e:
         return
     p = _post(e)
+    if p.get("stage") in (PUBLISHING, PUBLISHED, CANCELLED):
+        logger.info(f"ad_autopost: заказ #{order_id} — «заново» не применяю (этап {p.get('stage')})")
+        return
     p.update(texts=[], images=[], stage=COLLECT, stage_ts=time.time(), acked=False, reminded=False)
     _save_post(order_id, p)
     if tell_buyer:
@@ -1923,6 +2014,14 @@ _sched_task: Optional[asyncio.Task] = None
 
 async def start() -> None:
     global _sched_task
+    try:   # таблица orders (состояния и таймеры) — по записям заказов: после переноса данных / восстановления
+        with ad._lock:
+            entries = [dict(e) for e in ad._load().values() if e.get("post")]
+        ad_fsm.rebuild(entries)
+        for oid in ad_fsm.stuck(entries):
+            logger.error(f"ad_fsm: заказ #{oid} ведёт бот, но у него нет следующего шага — проверьте карточку")
+    except Exception as ex:
+        logger.warning(f"ad_fsm: таблица заказов: {ex}")
     if _sched_task is None or _sched_task.done():
         _sched_task = asyncio.create_task(_loop(), name="ad-autopost")
         logger.info("📣 Автопубликация рекламы: планировщик запущен")
@@ -1955,63 +2054,102 @@ async def _loop() -> None:
 
 
 async def _tick() -> None:
+    """Таймеры автомата (modules/ad_fsm.py): у каждого заказа, который ведёт бот, есть ближайшее действие."""
     now = time.time()
     with ad._lock:
         entries = [dict(e) for e in ad._load().values() if e.get("post")]
-    remind_sec = max(10, cfg().remind_after_min) * 60
     for e in entries:
         oid = e["order_id"]
-        p = _post(e)
-        st = p.get("stage")
+        t = ad_fsm.timer(e, now)
+        if t is None or t.at > now:
+            continue
         try:
-            if st == QUEUED and p.get("publish_at", 0) <= now:
-                _spawn(request_publish(oid, approved=True))
-            elif st == READY and now - p.get("stage_ts", now) > 60:
-                _spawn(request_publish(oid))
-            elif st == FAILED and p.get("retries", 0) < MAX_AUTO_RETRIES and now - p.get("stage_ts", now) > RETRY_FAILED_SEC:
-                _spawn(request_publish(oid, approved=True))      # под замком заказа — без двойной публикации
-            elif st == PUBLISHING and now - p.get("stage_ts", now) > 600:
-                # Бот перезапустился посреди публикации: пост мог успеть выйти — сам не повторяем
-                # (иначе в канале будет два одинаковых поста), решаете вы.
-                async with _locks[oid]:
-                    cur = ad.get(oid)
-                    pc = _post(cur) if cur else {}
-                    if pc.get("stage") != PUBLISHING or now - pc.get("stage_ts", now) <= 600:
-                        continue
-                    pc.update(stage=FAILED, stage_ts=now, retries=MAX_AUTO_RETRIES,
-                              fail_reason="публикация прервалась (перезапуск бота)")
-                    _save_post(oid, pc)
-                await _notify_admin(f"⚠️ <b>Публикация по заказу #{oid} прервалась</b> (бот перезапускался).\n"
-                                    "Проверьте канал: если поста нет — нажмите «🔁 Повторить»; если пост вышел — "
-                                    "«✍️ Опубликую сам» и пришлите мне ссылку на него.", _kb_failed(oid))
-            elif st == PUBLISHED:
-                # Срок закрепа/поста вышел: открепляем/удаляем. Сбой — повтор с паузой до 72 ч (срок не стираем)
-                if (p.get("unpin_at") and p["unpin_at"] <= now and p.get("pinned")
-                        and p.get("unpin_retry_at", 0) <= now and not p.get("deleted")):
-                    ok, err = await set_pin(oid, False)
-                    if not ok:
-                        await _cleanup_retry(oid, "unpin", err)
-                    p = _post(ad.get(oid) or e)
-                if (p.get("delete_at") and p["delete_at"] <= now and not p.get("deleted")
-                        and p.get("delete_retry_at", 0) <= now):
-                    ok, err = await delete_post(oid)
-                    if not ok:   # удалилось — видно в карточке; не удалилось — повторим сами
-                        await _cleanup_retry(oid, "delete", err)
-            elif st in (COLLECT, CONFIRM) and not p.get("reminded") and now - p.get("stage_ts", now) > remind_sec:
-                if st == COLLECT and (post_text(p) or p["images"]):
-                    if now - p.get("last_content_ts", now) < remind_sec:
-                        continue
-                    text = "Вы прислали часть поста 🙂 Если это всё — напишите «готово», и я покажу предпросмотр."
-                elif st == COLLECT:
-                    text = "Напоминаю: пришлите, пожалуйста, текст рекламного поста (и фото, если нужно) — " \
-                           "затем напишите «готово» 🙌"
-                else:
-                    text = "Пост готов к публикации 🙂 Если всё верно — напишите «да», если нужно исправить — «заново»."
-                p["reminded"] = True
-                _save_post(oid, p)
-                await ad._send_to_buyer(e, text)
+            await _TIMER_ACTIONS[t.action](e, now)
         except Exception as ex:
-            logger.warning(f"ad_autopost tick #{oid}: {ex}")
+            logger.warning(f"ad_autopost tick #{oid} ({t.action}): {ex}")
+
+
+async def _t_publish(e: dict, now: float) -> None:
+    _spawn(request_publish(e["order_id"]))
+
+
+async def _t_publish_approved(e: dict, now: float) -> None:
+    _spawn(request_publish(e["order_id"], approved=True))      # под замком заказа — без двойной публикации
+
+
+async def _t_start_if_free(e: dict, now: float) -> None:
+    """Заказ ждёт предыдущий в этом чате: тот уже не в работе — начинаем этот, иначе ждём дальше."""
+    oid, chat = e["order_id"], e.get("chat_id")
+    busy = [o for o in _orders_in_chat(chat) if o["order_id"] != oid and o.get("ts", 0) <= e.get("ts", 0)
+            and _post(o).get("stage") in IN_FLIGHT + (PUBLISHING,) and _post(o).get("stage") != PENDING]
+    if busy:
+        async with _locks[oid]:
+            cur = ad.get(oid)
+            if cur and _post(cur).get("stage") == PENDING:
+                pc = _post(cur)
+                pc["stage_ts"] = now
+                _save_post(oid, pc)
+        return
+    await _start_next_in_chat(chat)
+
+
+async def _t_remind(e: dict, now: float) -> None:
+    oid, p = e["order_id"], _post(e)
+    st = p.get("stage")
+    if st == COLLECT and (post_text(p) or p["images"]):
+        text = "Вы прислали часть поста 🙂 Если это всё — напишите «готово», и я покажу предпросмотр."
+    elif st == COLLECT:
+        text = "Напоминаю: пришлите, пожалуйста, текст рекламного поста (и фото, если нужно) — " \
+               "затем напишите «готово» 🙌"
+    else:
+        text = "Пост готов к публикации 🙂 Если всё верно — напишите «да», если нужно исправить — «заново»."
+    p["reminded"] = True
+    _save_post(oid, p)
+    await ad._send_to_buyer(e, text)
+
+
+async def _t_silent_buyer(e: dict, now: float) -> None:
+    """Покупатель молчит SILENT_BUYER_REFUND_H часов. Решение — возврат (раздел 5); пока автономия не
+    включена (теневой режим), решение только записывается, а заказ остаётся вам (карточка заказа)."""
+    from core import decisions
+    oid = e["order_id"]
+    hours = int(ad_fsm.silent_after_sec() // 3600)
+    await decisions.decide(oid, "refund_silent_buyer", f"покупатель не прислал пост / не ответил «да» за {hours} ч")
+    async with _locks[oid]:
+        cur = ad.get(oid)
+        if not cur:
+            return
+        pc = _post(cur)
+        if pc.get("stage") in (COLLECT, CONFIRM) and not pc.get("handoff"):
+            pc["handoff"] = "silent"
+            _save_post(oid, pc)
+
+
+async def _t_check_published(e: dict, now: float) -> None:
+    await recover_publishing(e["order_id"], now)
+
+
+async def _t_cleanup(e: dict, now: float) -> None:
+    """Срок закрепа/поста вышел: открепляем/удаляем. Сбой — повтор с паузой до 72 ч (срок не стираем)."""
+    oid, p = e["order_id"], _post(e)
+    if (p.get("unpin_at") and p["unpin_at"] <= now and p.get("pinned")
+            and p.get("unpin_retry_at", 0) <= now and not p.get("deleted")):
+        ok, err = await set_pin(oid, False)
+        if not ok:
+            await _cleanup_retry(oid, "unpin", err)
+        p = _post(ad.get(oid) or e)
+    if (p.get("delete_at") and p["delete_at"] <= now and not p.get("deleted")
+            and p.get("delete_retry_at", 0) <= now):
+        ok, err = await delete_post(oid)
+        if not ok:   # удалилось — видно в карточке; не удалилось — повторим сами
+            await _cleanup_retry(oid, "delete", err)
+
+
+_TIMER_ACTIONS = {
+    "publish": _t_publish, "publish_approved": _t_publish_approved, "start_if_free": _t_start_if_free,
+    "remind": _t_remind, "silent_buyer": _t_silent_buyer, "check_published": _t_check_published,
+    "cleanup": _t_cleanup,
+}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
