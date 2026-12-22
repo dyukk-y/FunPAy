@@ -138,6 +138,8 @@ def secrets_env(tmp_path, monkeypatch):
     import utils.tg_backup as b
     from config.settings import config_manager
     s = config_manager.settings
+    monkeypatch.setattr(config_manager, "save", lambda: None)     # тестовые «секреты» не пишем в data/config.json
+    monkeypatch.setattr(config_manager, "created_fresh", False)
     monkeypatch.setattr(s.funpay, "golden_key", SECRET)
     monkeypatch.setattr(s.funpay, "proxy", "user:PROXYPASS@1.2.3.4:8080")
     monkeypatch.setattr(s.ai, "api_key", "sk-AIKEY-SECRET")

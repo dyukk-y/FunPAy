@@ -138,6 +138,10 @@ class FakeAccount:
     def get_chat_history(self, chat_id, interlocutor_username=None):
         return list(self.history)
 
+    def get_chats_histories(self, chats):
+        """История чата: наши отправленные сообщения (для проверки «дошло ли» после сбоя)."""
+        return {cid: [NS(author_id=ME, text=t) for c, t in self.sent if str(c) == str(cid)] for cid in chats}
+
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
@@ -1284,3 +1288,98 @@ def test_pending_order_starts_when_previous_is_cancelled(env):
     env.clock["t"] += 31 * 60
     env.run(env.ap._tick())
     assert env.ad.get("PEND0003")["post"]["stage"] == env.ap.COLLECT
+
+
+
+# ─── Раздел 8: аварийная остановка на каждом шаге заказа ────────────────────
+
+CRASH_POINTS = ["after_pay", "after_text", "after_done", "before_send", "after_send", "link_unknown", "before_delete"]
+
+
+def _restart(env):
+    """Процесс умер и запустился заново: память пуста, база на диске."""
+    from core import actions, state_db
+    state_db.close_all()
+    env.ap._locks.clear()
+    env.ap._tasks.clear()
+    actions._inflight.clear()
+    actions._chat_locks.clear()
+    env.ap._channel_cache.update(ts=0, ok=False, msg="")
+
+
+def _drive(env, hours, step=300):
+    from core import actions
+    end = env.clock["t"] + hours * 3600
+    while env.clock["t"] < end:
+        env.clock["t"] += step
+        env.run(env.ap._tick())
+        env.run(actions.process_due())
+
+
+@pytest.mark.parametrize("point", CRASH_POINTS)
+def test_kill9_at_every_step_order_completes_without_duplicates(env, monkeypatch, point):
+    from core import actions
+    oid, text = "KILL0001", "Реклама канала про путешествия, подписывайтесь сейчас"
+
+    def die_in(target, attr):
+        real = getattr(target, attr)
+
+        async def die(*a, **kw):
+            setattr(target, attr, real)
+            raise asyncio.CancelledError()
+        monkeypatch.setattr(target, attr, die)
+
+    def step(fn):
+        try:
+            fn()
+        except asyncio.CancelledError:
+            pass
+
+    # Бот уже публиковал в этот канал (знает номер последнего сообщения) — обычная работа
+    _publish_one(env, "KILLBASE", "Предыдущий заказ, уже опубликован в канале")
+    env.run(env.orx.handle_order_confirmed(NS(id="KILLBASE", chat_id=777, buyer_username="Vasya")))
+    env.acc.sent.clear()
+    if point == "before_send":
+        die_in(env.ap, "_send_post")
+    elif point == "after_send":
+        die_in(env.ap, "_after_published")
+    elif point == "link_unknown":
+        # FunPay принял ссылку, а бот упал, не записав «отправлено» (статус «неизвестно»)
+        real_exec = actions._executors["fp_msg"]
+
+        async def accept_then_die(pl):
+            if "t.me/" in pl["text"]:
+                monkeypatch.setitem(actions._executors, "fp_msg", real_exec)
+                await real_exec(pl)
+                raise asyncio.CancelledError()
+            return await real_exec(pl)
+        monkeypatch.setitem(actions._executors, "fp_msg", accept_then_die)
+
+    step(lambda: env.pay(oid, "Пост на 24 часа"))
+    if point == "after_pay":
+        _restart(env)
+    step(lambda: env.buyer(text))
+    if point == "after_text":
+        _restart(env)
+    step(lambda: env.buyer("готово"))
+    if point == "after_done":
+        _restart(env)
+    step(lambda: env.buyer("да"))
+    if point in ("before_send", "after_send", "link_unknown"):
+        _restart(env)
+    if point == "before_delete":
+        die_in(env.ap, "delete_post")
+    try:
+        _drive(env, 25)
+    except asyncio.CancelledError:
+        _restart(env)
+        _drive(env, 2)
+
+    posts = [c for c in env.bot.channel_posts() if "путешествия" in (c[2] or "")]
+    links = [t for t in fp_texts(env) if "t.me/" in t]
+    assert len(posts) == 1, f"{point}: постов {len(posts)}"
+    assert len(links) == 1, f"{point}: ссылок покупателю {len(links)}"
+    p = env.ad.get(oid)["post"]
+    assert p["stage"] == env.ap.PUBLISHED and p.get("deleted"), point
+    assert sum(1 for c in env.bot.calls if c[0] in ("delete", "delete1") and c[1] == CHANNEL
+               and 10 not in (c[2] if isinstance(c[2], list) else [c[2]])) == 1      # удалён ровно один раз
