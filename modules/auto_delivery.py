@@ -492,70 +492,77 @@ async def handle_order_paid(order) -> None:
             logger.info(f"auto_delivery: отложенная выдача лота {lot_id} на {delay_sec}с")
             await asyncio.sleep(delay_sec)
 
-        # Формируем текст по типу (расходные типы вычитают ключи из файла)
-        text, success, restore = await _build_delivery_text(lot_id, info, count)
+        from utils import shutdown
+        async with shutdown.critical(f"выдача #{order_id}"):     # SIGTERM дождётся конца выдачи
+            await _deliver_locked(order, order_id, client, chat_id, lot_id, info, count, cfg)
 
-        loop = asyncio.get_event_loop()
 
-        if not success:
-            # Ключи закончились — шлём out_of_stock + автодеактивация
-            await loop.run_in_executor(
-                None, client.send_message, chat_id, cfg.out_of_stock_message
-            )
-            logger.warning(f"auto_delivery: лот {lot_id} — ключи закончились")
-            await event_bus.emit("delivery_out_of_stock", order)
-            if config_manager.settings.auto_activation.enabled:
-                try:
-                    from modules.auto_deactivation import deactivate_lot
-                    await deactivate_lot(lot_id, client=client)
-                except Exception as e:
-                    logger.warning(f"auto-deactivate {lot_id}: {e}")
-            return
+async def _deliver_locked(order, order_id, client, chat_id, lot_id, info, count, cfg) -> None:
+    """Выдача под блокировкой лота: ключи вычитаются, отправляются, заказ помечается выданным."""
+    # Формируем текст по типу (расходные типы вычитают ключи из файла)
+    text, success, restore = await _build_delivery_text(lot_id, info, count)
 
-        # Отправляем ДО пометки «выдано». send_message сам режет длинный текст
-        # по 20 строк и делает ретраи; в executor — чтобы ретраи не блокировали
-        # event loop (мы всё ещё под локом лота, гонок нет).
-        sent = await loop.run_in_executor(None, client.send_message, chat_id, text)
+    loop = asyncio.get_event_loop()
 
-        if not sent:
-            # Отправка не подтвердилась: возвращаем вычтенные ключи в файл
-            # и НЕ помечаем заказ выданным — повторное событие об оплате
-            # (или рестарт) попробует выдать снова.
-            if restore is not None:
-                try:
-                    restore()
-                    logger.warning(
-                        f"auto_delivery: лот {lot_id} — отправка не удалась, "
-                        f"ключи возвращены в файл"
-                    )
-                except Exception as e:
-                    logger.error(f"auto_delivery: не смог вернуть ключи лота {lot_id}: {e}")
-            logger.warning(
-                f"auto_delivery: лот {lot_id} — не удалось отправить товар. "
-                f"Проверьте заказ #{order_id} вручную."
-            )
+    if not success:
+        # Ключи закончились — шлём out_of_stock + автодеактивация
+        await loop.run_in_executor(
+            None, client.send_message, chat_id, cfg.out_of_stock_message
+        )
+        logger.warning(f"auto_delivery: лот {lot_id} — ключи закончились")
+        await event_bus.emit("delivery_out_of_stock", order)
+        if config_manager.settings.auto_activation.enabled:
             try:
-                from modules.notifications import _send_to_all
-                await _send_to_all(
-                    f"❌ <b>Автовыдача не удалась</b>\n\n"
-                    f"Заказ <code>#{order_id}</code>, лот <code>{lot_id}</code>: "
-                    f"сообщение с товаром не доставлено.\n"
-                    f"Ключи возвращены в файл. Выдайте вручную или дождитесь повторного события."
+                from modules.auto_deactivation import deactivate_lot
+                await deactivate_lot(lot_id, client=client)
+            except Exception as e:
+                logger.warning(f"auto-deactivate {lot_id}: {e}")
+        return
+
+    # Отправляем ДО пометки «выдано». send_message сам режет длинный текст
+    # по 20 строк и делает ретраи; в executor — чтобы ретраи не блокировали
+    # event loop (мы всё ещё под локом лота, гонок нет).
+    sent = await loop.run_in_executor(None, client.send_message, chat_id, text)
+
+    if not sent:
+        # Отправка не подтвердилась: возвращаем вычтенные ключи в файл
+        # и НЕ помечаем заказ выданным — повторное событие об оплате
+        # (или рестарт) попробует выдать снова.
+        if restore is not None:
+            try:
+                restore()
+                logger.warning(
+                    f"auto_delivery: лот {lot_id} — отправка не удалась, "
+                    f"ключи возвращены в файл"
                 )
             except Exception as e:
-                logger.debug(f"delivery fail notify: {e}")
-            return
+                logger.error(f"auto_delivery: не смог вернуть ключи лота {lot_id}: {e}")
+        logger.warning(
+            f"auto_delivery: лот {lot_id} — не удалось отправить товар. "
+            f"Проверьте заказ #{order_id} вручную."
+        )
+        try:
+            from modules.notifications import _send_to_all
+            await _send_to_all(
+                f"❌ <b>Автовыдача не удалась</b>\n\n"
+                f"Заказ <code>#{order_id}</code>, лот <code>{lot_id}</code>: "
+                f"сообщение с товаром не доставлено.\n"
+                f"Ключи возвращены в файл. Выдайте вручную или дождитесь повторного события."
+            )
+        except Exception as e:
+            logger.debug(f"delivery fail notify: {e}")
+        return
 
-        # Только теперь помечаем заказ выданным.
-        if order_id:
-            _mark_delivered(order_id)
+    # Только теперь помечаем заказ выданным.
+    if order_id:
+        _mark_delivered(order_id)
 
-        logger.info(f"auto_delivery → лот {lot_id} ({info['type']}, {count} шт.)")
-        audit(0, "AUTO_DELIVERY", data=f"lot={lot_id} type={info['type']} count={count} order={order_id}")
-        await event_bus.emit("delivery_sent", order, text)
+    logger.info(f"auto_delivery → лот {lot_id} ({info['type']}, {count} шт.)")
+    audit(0, "AUTO_DELIVERY", data=f"lot={lot_id} type={info['type']} count={count} order={order_id}")
+    await event_bus.emit("delivery_sent", order, text)
 
-        # Проверка низкого остатка
-        await _check_low_stock(lot_id, info)
+    # Проверка низкого остатка
+    await _check_low_stock(lot_id, info)
 
 
 async def _build_delivery_text(

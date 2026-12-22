@@ -1354,45 +1354,55 @@ async def request_publish(order_id: str, approved: bool = False, now: bool = Fal
     Покупатель сказал «да» → публикуем (или ставим в очередь / на вашу проверку).
     approved — вы одобрили (если включена проверка); now — «📣 Опубликовать сейчас» (без очереди).
     """
+    from utils import shutdown
+    if shutdown.stopping():
+        # Бот останавливается: новую публикацию не начинаем — после запуска её продолжит планировщик
+        logger.info(f"ad_autopost: #{order_id} — остановка бота, публикация после перезапуска")
+        return
     try:
-        async with _locks[order_id]:
-            e = ad.get(order_id)
-            if not e:
-                return
-            p = _post(e)
-            st = p.get("stage")
-            # 🔐 Публикуем только то, что покупатель подтвердил (или вы нажали «Опубликовать сейчас»):
-            # отмена, возврат, ручной режим, уже опубликованный пост — никогда.
-            if st in NEVER_PUBLISH or (not now and st not in AUTO_PUBLISH_STAGES):
-                logger.info(f"ad_autopost: заказ #{order_id} — публикация не запущена (этап {st})")
-                return
-            if not (post_text(p) or p["images"] or p.get("kind") == "repost"):
-                return
-            if cfg().require_approval and not approved:
-                p.update(stage=APPROVAL, stage_ts=time.time())
-                _save_post(order_id, p)
-                await ad._send_to_buyer(e, "Спасибо! Пост передан на проверку — опубликую в ближайшее время 🙌")
-                await _notify_admin(_approval_card(e, p), _kb_approval(order_id))
-                return
-            if not now and not _is_story(e):      # история не занимает ленту — очередь «топа» не нужна
-                when, reason = planned_time(order_id)
-                if when - time.time() > 30:
-                    already = p.get("stage") == QUEUED and abs(p.get("publish_at", 0) - when) < 60
-                    p.update(stage=QUEUED, publish_at=when, stage_ts=time.time())
-                    _save_post(order_id, p)
-                    if not already:
-                        head = "Хорошо, перенёс 🙂 Опубликую" if p.pop("rescheduled", False) else \
-                            "Спасибо! Ваш пост будет опубликован"
-                        _save_post(order_id, p)
-                        await ad._send_to_buyer(e, f"{head} {_fmt_ts(when)} по МСК — "
-                                                   f"{reason}. Я пришлю ссылку сразу после публикации.")
-                        pass   # карточка заказа покажет «🕒 В очереди»
-                    return
-            p.update(stage=PUBLISHING, stage_ts=time.time())
-            _save_post(order_id, p)
-        await _do_publish(order_id)
+        async with shutdown.critical(f"публикация #{order_id}"):
+            await _request_publish_locked(order_id, approved, now)
     except Exception as ex:
         logger.exception(f"ad_autopost.request_publish: {ex}")
+
+
+async def _request_publish_locked(order_id: str, approved: bool, now: bool) -> None:
+    async with _locks[order_id]:
+        e = ad.get(order_id)
+        if not e:
+            return
+        p = _post(e)
+        st = p.get("stage")
+        # 🔐 Публикуем только то, что покупатель подтвердил (или вы нажали «Опубликовать сейчас»):
+        # отмена, возврат, ручной режим, уже опубликованный пост — никогда.
+        if st in NEVER_PUBLISH or (not now and st not in AUTO_PUBLISH_STAGES):
+            logger.info(f"ad_autopost: заказ #{order_id} — публикация не запущена (этап {st})")
+            return
+        if not (post_text(p) or p["images"] or p.get("kind") == "repost"):
+            return
+        if cfg().require_approval and not approved:
+            p.update(stage=APPROVAL, stage_ts=time.time())
+            _save_post(order_id, p)
+            await ad._send_to_buyer(e, "Спасибо! Пост передан на проверку — опубликую в ближайшее время 🙌")
+            await _notify_admin(_approval_card(e, p), _kb_approval(order_id))
+            return
+        if not now and not _is_story(e):      # история не занимает ленту — очередь «топа» не нужна
+            when, reason = planned_time(order_id)
+            if when - time.time() > 30:
+                already = p.get("stage") == QUEUED and abs(p.get("publish_at", 0) - when) < 60
+                p.update(stage=QUEUED, publish_at=when, stage_ts=time.time())
+                _save_post(order_id, p)
+                if not already:
+                    head = "Хорошо, перенёс 🙂 Опубликую" if p.pop("rescheduled", False) else \
+                        "Спасибо! Ваш пост будет опубликован"
+                    _save_post(order_id, p)
+                    await ad._send_to_buyer(e, f"{head} {_fmt_ts(when)} по МСК — "
+                                               f"{reason}. Я пришлю ссылку сразу после публикации.")
+                    pass   # карточка заказа покажет «🕒 В очереди»
+                return
+        p.update(stage=PUBLISHING, stage_ts=time.time())
+        _save_post(order_id, p)
+    await _do_publish(order_id)
 
 
 def _client_for_acc(acc=None):
@@ -1768,6 +1778,12 @@ def on_duration_set(order_id: str) -> None:
 
 
 async def delete_post(order_id: str) -> Tuple[bool, str]:
+    from utils import shutdown
+    async with shutdown.critical(f"удаление поста #{order_id}"):
+        return await _delete_post(order_id)
+
+
+async def _delete_post(order_id: str) -> Tuple[bool, str]:
     e = ad.get(order_id)
     if not e:
         return False, "заказ не найден"

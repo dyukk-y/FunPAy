@@ -516,6 +516,11 @@ def _main_safe() -> None:
             from utils import health
             health.start()
 
+            # SIGTERM (хостинг пересобирает/останавливает) — дождаться текущей публикации/выдачи (до 20 с),
+            # сохранить состояние и выйти (utils/shutdown.py)
+            from utils import shutdown as _shutdown
+            _shutdown.install(asyncio.get_running_loop())
+
             await start_background_modules()
             await start_funpay_if_configured()
 
@@ -581,8 +586,8 @@ def _main_safe() -> None:
 
         # ─── Запуск ──────────────────────────────────────────────────────────
 
-        # SIGTERM (хостинг останавливает/передеплоит) — это штатная остановка,
-        # а не сбой: отмечаем, чтобы при следующем старте не было ложной тревоги
+        # SIGTERM до запуска главного цикла (бот ещё ничего не делает) — штатная остановка сразу.
+        # Когда цикл запущен, обработчик заменяет utils/shutdown.install (ждёт текущие действия).
         try:
             import signal as _signal
 
