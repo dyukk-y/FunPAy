@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import html
+import re
 
 from aiogram import F, Router, types
 from aiogram.filters import Command, StateFilter
@@ -38,6 +39,9 @@ async def _deny(ev) -> bool:
     if isinstance(ev, types.CallbackQuery):
         await ev.answer("⛔ Только для админов", show_alert=True)
     return True
+
+
+_TG_POST = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:c/\d+/\d+|s/\w+/\d+|\w+/s/\d+|\w+/\d+)(?:[/?#]\S*)?$", re.I)
 
 
 def _admin_with_link(m: types.Message) -> bool:
@@ -99,7 +103,11 @@ async def ad_link_plain(msg: types.Message, state: FSMContext) -> None:
     """Админ просто прислал ссылку, а заказы ждут — подставляем в нужный."""
     link = ad.extract_link(msg.text)
     waiting = ad.manual_waiting()
-    if len(waiting) == 1:
+    rest = (msg.text or "").replace(link.replace("https://", ""), " ")
+    rest = re.sub(r"https?://\S+", " ", rest)
+    clear_post = bool(_TG_POST.match(link)) and len(re.findall(r"\w{2,}", rest)) <= 3
+    if len(waiting) == 1 and clear_post:
+        # явная ссылка на пост/историю в Telegram и один ждущий заказ — отправляем сразу
         await _report(msg, waiting[0]["order_id"], await ad.attach_link(waiting[0]["order_id"], link))
         return
     await state.set_state(AdStates.choose)

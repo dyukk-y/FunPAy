@@ -197,3 +197,12 @@ def test_duration_post_vs_pin_and_top(title, hours, top, pin_hours):
 def test_is_ad_lot(title, is_ad):
     from utils.ad_duration import is_ad_lot
     assert is_ad_lot(title) is is_ad
+
+
+@pytest.mark.parametrize("link,ok", [
+    ("https://t.me/mychannel/55", True), ("https://t.me/c/123456/7", True), ("https://t.me/mychannel/s/3", True),
+    ("https://t.me/mychannel", False), ("https://funpay.com/orders/ABC/", False), ("https://youtube.com/x", False),
+])
+def test_only_clear_post_links_are_sent_without_asking(link, ok):
+    from bot.handlers.ad_orders import _TG_POST
+    assert bool(_TG_POST.match(link)) is ok
