@@ -1,7 +1,6 @@
 """Кнопки управления автопубликацией (карточки заказов и /ads)."""
 from __future__ import annotations
 
-import html
 
 from aiogram import F, Router, types
 from aiogram.fsm.context import FSMContext

@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import List, Optional
+from typing import List
 
 from config.settings import config_manager
 from core.funpay_client import funpay_client

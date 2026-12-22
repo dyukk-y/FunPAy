@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -315,8 +314,6 @@ async def cmd_sys(msg: types.Message) -> None:
     if LOG_DIR.exists():
         log_size = sum(f.stat().st_size for f in LOG_DIR.glob("**/*") if f.is_file())
 
-    # Аптайм бота
-    started = config_manager.settings.funpay.account_id
     text = (
         f"🖥 <b>Системная информация</b>\n\n"
         f"OS: <code>{platform.system()} {platform.release()}</code>\n"

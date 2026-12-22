@@ -12,8 +12,13 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+COPY requirements.txt requirements-security.txt ./
+# Второй шаг — обновления безопасности поверх (aiohttp 3.14.5, см. requirements-security.txt),
+# затем проверка, что всё импортируется и стоит нужная версия
+RUN pip install --upgrade pip \
+    && pip install -r requirements.txt \
+    && pip install --no-deps -r requirements-security.txt \
+    && python -c "import aiohttp, aiogram, requests, urllib3; assert aiohttp.__version__ == '3.14.5', aiohttp.__version__"
 
 COPY . .
 

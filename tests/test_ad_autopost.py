@@ -184,7 +184,7 @@ def env(tmp_path, monkeypatch):
     from config.settings import AutonomySettings
     monkeypatch.setattr(s, "autonomy", AutonomySettings())
     saved = (s.ad_flow, s.ad_post, s.order_confirm_reply, s.ask_review)
-    s.ad_flow, s.ad_post = AdFlowSettings(), AdPostSettings()
+    s.ad_flow, s.ad_post = AdFlowSettings(), AdPostSettings(channel_id=CHANNEL)
     s.order_confirm_reply, s.ask_review = OrderConfirmReplySettings(), AskReviewSettings()
     ap._channel_cache.update(ts=0, ok=False, msg="")
     ap._tasks.clear()
@@ -979,7 +979,6 @@ def test_messages_in_queue_reach_you(env):
 
 
 def test_repost_can_be_published_now_by_button(env):
-    import asyncio as aio
     from bot.handlers import ad_autopost as h
     env.pay("RPNOW001", "Репост в канал 24ч")
     env.buyer("https://t.me/somechannel/55")

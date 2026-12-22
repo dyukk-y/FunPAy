@@ -11,7 +11,7 @@ from __future__ import annotations
 import html as _html
 import re as _re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton

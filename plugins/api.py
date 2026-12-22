@@ -13,17 +13,18 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import json
 import secrets
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from config.settings import config_manager
 from core.event_bus import event_bus
+
+if TYPE_CHECKING:
+    from plugins.manager import PluginManager
 from core.funpay_client import funpay_client
 from utils.logger import logger
 

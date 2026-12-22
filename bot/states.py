@@ -65,3 +65,4 @@ class AdStates(StatesGroup):
     duration = State()
     choose = State()
     template = State()
+    channel = State()

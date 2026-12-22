@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -73,6 +72,16 @@ except (TypeError, SyntaxError) as _e:
 import re as _re_mod
 _PRIVATE_NODE_RX = _re_mod.compile(r"^users-\d+-\d+$")
 
+
+
+def _log_dispatch_error(fut) -> None:
+    """Событие FunPay упало при обработке — пишем в лог (иначе ошибка терялась бы молча)."""
+    try:
+        exc = fut.exception()
+    except BaseException:          # отменено при остановке бота — это нормально
+        return
+    if exc is not None:
+        logger.error(f"Обработка события FunPay упала: {type(exc).__name__}: {exc}")
 
 class FunPayClient:
     """
@@ -433,7 +442,8 @@ class FunPayClient:
                             self._dispatch(ev),
                             self._main_loop,
                         )
-                        # Не ждём future — но логируем если оно сразу упало
+                        # Не ждём future, но ошибку обработки события не теряем молча
+                        future.add_done_callback(_log_dispatch_error)
                     except Exception as e:
                         logger.error(f"Не удалось запланировать _dispatch: {e}")
                 else:
@@ -524,11 +534,10 @@ class FunPayClient:
         чем сравнение по type(ev).__name__.
         """
         try:
-            from FunPayAPI.common.enums import EventTypes, OrderStatuses, MessageTypes
+            from FunPayAPI.common.enums import EventTypes, OrderStatuses
         except ImportError:
             EventTypes = None
             OrderStatuses = None
-            MessageTypes = None
 
         ev_type = getattr(ev, "type", None)
         type_name = getattr(ev_type, "name", None) or type(ev).__name__
@@ -640,7 +649,8 @@ class FunPayClient:
         import time as _t
         now = _t.time()
 
-        if not self._old_mode_fallback:
+        forced = bool(config_manager.settings.legacy_message_mode.enabled)   # «устаревший режим» в меню
+        if not self._old_mode_fallback and not forced:
             if now - self._last_new_message_ts < self.FALLBACK_AFTER_SEC:
                 return
             self._activity_without_new_message += 1
@@ -936,7 +946,8 @@ class FunPayClient:
             try:
                 # update_last_saved_message=False — иначе FunPayAPI попытается
                 # обновить кэш и упадёт с "'NoneType' object has no attribute 'text'"
-                self.account.send_message(cid, text, update_last_saved_message=False)
+                extra = {"leave_as_unread": True} if config_manager.settings.read_receipt.enabled else {}
+                self.account.send_message(cid, text, update_last_saved_message=False, **extra)
                 self._register_outgoing(cid, text)
                 return True
 

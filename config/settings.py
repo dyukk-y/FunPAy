@@ -14,6 +14,9 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "data" / "config.json"
+# Канал рекламы, который раньше был зашит в код (дефект 16). Новым установкам — только AD_CHANNEL_ID
+# или меню; старым миграция «ad_channel_v7» сохраняет этот канал, чтобы ничего не сломалось.
+LEGACY_AD_CHANNEL_ID = -1002120185316
 CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
@@ -145,13 +148,6 @@ class AutoActivationSettings(BaseModel):
     activate_on_restock: bool = True
 
 
-class AutoRefundSettings(BaseModel):
-    """Авто-возврат денег за заказы."""
-    enabled: bool = False
-    refund_on_bad_review: bool = False    # возвращать при оценке ниже X
-    bad_review_threshold: int = 2         # <= этой оценки
-
-
 class AutoWithdrawSettings(BaseModel):
     """Авто-вывод средств с баланса."""
     enabled: bool = False
@@ -170,14 +166,6 @@ class AutoWithdrawSettings(BaseModel):
     payment_method: str = "card"
     # Реквизиты получателя (карта/кошелёк/адрес)
     payment_details: str = ""
-
-
-class CompetitorParserSettings(BaseModel):
-    """Парсер цен конкурентов."""
-    enabled: bool = False
-    interval_minutes: int = 60
-    auto_adjust: bool = False             # автоматически корректировать свои цены
-    margin_percent: float = 1.0           # быть на N% ниже минимальной цены конкурента
 
 
 class AntiDumpingSettings(BaseModel):
@@ -232,7 +220,7 @@ class AntibanSettings(BaseModel):
 class AnalyticsSettings(BaseModel):
     """Аналитика и статистика."""
     enabled: bool = True
-    save_orders_history: bool = True
+    save_orders_history: bool = True      # записывать заказы в analytics.db (выручка в /stats и сводке)
 
 
 class AISettings(BaseModel):
@@ -252,9 +240,6 @@ class AISettings(BaseModel):
 
     # 29: улучшение черновиков сообщений
     rewrite_drafts: bool = False
-
-    # 30: ИИ-аудит магазина
-    shop_audit_enabled: bool = False
 
 
 class UpdateSettings(BaseModel):
@@ -295,12 +280,13 @@ class AutoRestoreSettings(BaseModel):
 
 
 class LegacyMessageModeSettings(BaseModel):
-    """Устаревший режим сообщений (для совместимости с FunPay)."""
+    """Устаревший режим сообщений: читать сообщения из списка чатов сразу, не дожидаясь,
+    пока бот сам заметит, что события NEW_MESSAGE перестали приходить."""
     enabled: bool = False
 
 
 class ReadReceiptSettings(BaseModel):
-    """Не отмечать прочитанным при отправке."""
+    """Не отмечать чат прочитанным, когда бот отправляет в него сообщение (leave_as_unread FunPayAPI)."""
     enabled: bool = False  # включено = НЕ отмечать
 
 
@@ -339,7 +325,8 @@ class AdPostSettings(BaseModel):
     срока удаляет пост. Бот должен быть админом канала.
     """
     enabled: bool = True
-    channel_id: int = -1002120185316
+    channel_id: int = 0                   # канал (AD_CHANNEL_ID); 0 — не задан. Старым установкам миграция
+                                          # сохраняет прежний канал (LEGACY_AD_CHANNEL_ID ниже)
     channel_username: str = ""            # заполняется сам (для красивых ссылок t.me/<username>/<id>)
     channel_title: str = ""
     require_approval: bool = False        # True — перед публикацией спросить вас «✅ Опубликовать?»
@@ -519,9 +506,7 @@ class Settings(BaseModel):
     order_confirm_reply: OrderConfirmReplySettings = Field(default_factory=OrderConfirmReplySettings)
 
     # Прочее
-    auto_refund: AutoRefundSettings = Field(default_factory=AutoRefundSettings)
     auto_withdraw: AutoWithdrawSettings = Field(default_factory=AutoWithdrawSettings)
-    competitor_parser: CompetitorParserSettings = Field(default_factory=CompetitorParserSettings)
     anti_dumping: AntiDumpingSettings = Field(default_factory=AntiDumpingSettings)
     lot_desc_generator: LotDescGeneratorSettings = Field(default_factory=LotDescGeneratorSettings)
     blacklist: BlacklistSettings = Field(default_factory=BlacklistSettings)
@@ -556,11 +541,17 @@ class ConfigManager:
         self._lock = threading.RLock()
         # Конфиг создан с нуля (первый запуск или хостинг стёр data/) — можно восстановить из копии в Telegram
         self.created_fresh: bool = not path.exists()
+        # Какие одноразовые миграции уже применены. Храним в памяти и пишем при КАЖДОМ сохранении:
+        # раньше save() их терял, и после перезапуска миграции срабатывали снова — сбрасывали
+        # тексты и включали выключенные владельцем модули.
+        self._migrations: dict = {}
         self.settings: Settings = self._load()
 
     def _load(self) -> Settings:
         if not self.path.exists():
             settings = Settings()
+            # Новый файл: миграция канала «для старых установок» не нужна (канал задаётся явно)
+            self._migrations = {"ad_channel_v7": True}
             self._write(settings)
             return settings
         try:
@@ -569,6 +560,9 @@ class ConfigManager:
 
             # ── Миграции для старых конфигов ────────────────────────────────
             migrations = data.get("_migrations_applied", {}) or {}
+            if not isinstance(migrations, dict):
+                migrations = {}
+            self._migrations = migrations
             need_save = False
 
             # На старых конфигах new_messages=False по дефолту → включаем
@@ -625,10 +619,16 @@ class ConfigManager:
                 if settings.sales_brain.mode in ("off", "suggest"):
                     settings.sales_brain.mode = "auto"
                 settings.sales_brain.auto_threshold = max(settings.sales_brain.auto_threshold, 0.7)
-                if not settings.ad_post.channel_id:
-                    settings.ad_post.channel_id = AdPostSettings().channel_id
                 settings.ad_post.enabled = True
                 migrations["fork_auto_v2"] = True
+                need_save = True
+
+            # Дефект 16: ID канала больше не зашит в код. Старая установка (файл создан прежней версией)
+            # с пустым каналом раньше работала на канале по умолчанию — сохраняем его явно.
+            if not migrations.get("ad_channel_v7"):
+                if not settings.ad_post.channel_id:
+                    settings.ad_post.channel_id = LEGACY_AD_CHANNEL_ID
+                migrations["ad_channel_v7"] = True
                 need_save = True
 
             # Форк v6: еженедельное обновление счётчика в лотах включено (первый запуск — в следующий слот)
@@ -682,11 +682,7 @@ class ConfigManager:
                 settings.funpay.sync_legacy_from_active()
 
             if need_save:
-                # Пишем миграции прямо в файл (pydantic-модель их не хранит)
-                self._write(settings)
-                full = json.loads(self.path.read_text(encoding="utf-8"))
-                full["_migrations_applied"] = migrations
-                self._atomic_write(json.dumps(full, ensure_ascii=False, indent=2))
+                self._write(settings)          # вместе с _migrations_applied
             return settings
         except Exception:
             # Файл повреждён — делаем backup и создаём новый.
@@ -699,11 +695,14 @@ class ConfigManager:
             except Exception:
                 pass
             settings = Settings()
+            self._migrations = {}
             self._write(settings)
             return settings
 
     def _write(self, settings: Settings) -> None:
-        self._atomic_write(json.dumps(settings.model_dump(), ensure_ascii=False, indent=2))
+        full = settings.model_dump()
+        full["_migrations_applied"] = dict(self._migrations)   # pydantic-модель их не хранит
+        self._atomic_write(json.dumps(full, ensure_ascii=False, indent=2))
 
     def _atomic_write(self, text: str) -> None:
         """
@@ -751,6 +750,9 @@ class ConfigManager:
         """Подменить настройки целиком (восстановление из резервной копии)."""
         with self._lock:
             self.settings = Settings.model_validate(data)
+            mig = data.get("_migrations_applied") if isinstance(data, dict) else None
+            if isinstance(mig, dict):
+                self._migrations = dict(mig)
             self._write(self.settings)
 
     def update(self, **kwargs: Any) -> None:

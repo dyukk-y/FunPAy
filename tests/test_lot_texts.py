@@ -294,7 +294,7 @@ def test_replace_and_price_filters(env):
 
 def test_errors_do_not_crash(env):
     lt, cfg, make = env
-    acc = make({i: (LOT_TEXT, 100.0) for i in range(1, 9)}, fail_save=range(1, 9))
+    make({i: (LOT_TEXT, 100.0) for i in range(1, 9)}, fail_save=range(1, 9))
     rep = run(lt.run_job(lt.weekly_job()))
     assert rep.ok and rep.aborted                # остановился после 5 ошибок подряд
     assert len(rep.failed) == lt.MAX_CONSECUTIVE_ERRORS

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import html
-from typing import Optional, Tuple
+from typing import Tuple
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -26,7 +26,7 @@ from config.settings import config_manager
 from core.funpay_client import accounts_manager
 from modules.notifications import mute_chat, unmute_chat
 from utils.logger import logger
-from utils.variables import send_with_vars, substitute
+from utils.variables import send_with_vars
 
 router = Router(name="quick_reply")
 

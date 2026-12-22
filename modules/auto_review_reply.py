@@ -11,7 +11,6 @@ from config.settings import config_manager
 from core.event_bus import Event, event_bus
 from core.funpay_client import accounts_manager
 from utils.logger import logger
-from utils.variables import send_with_vars
 
 
 def _truncate_review_text(text: str, max_chars: int = 999, max_lines: int = 10) -> str:

@@ -233,7 +233,7 @@ def _active_orders() -> list:
 def menu_text() -> str:
     from modules import ad_autopost as ap
     from modules import work_mode
-    x, pc = config_manager.settings.ad_flow, config_manager.settings.ad_post
+    pc = config_manager.settings.ad_post
     lines = ["📢 <b>Реклама</b>", ""]
     if pc.active():
         st = ap._channel_cache.get("msg") or "канал ещё не проверялся — нажмите «🔄 Проверить канал»"
@@ -243,6 +243,9 @@ def menu_text() -> str:
                   f"🔎 Проверка перед публикацией: <b>{'вкл' if pc.require_approval else 'выкл'}</b> · "
                   f"🗑 удаление по сроку: <b>{'вкл' if pc.delete_after_expiry else 'выкл'}</b>",
                   f"🌙 Тихие часы: <b>{_quiet_label()}</b> · ✍️ подпись: <b>{html.escape(pc.footer) if pc.footer else 'нет'}</b>"]
+    elif pc.enabled and not pc.channel_id:
+        lines.append("📡 <b>Канал не задан.</b> Нажмите «📡 Канал» и перешлите сюда любое сообщение из своего канала "
+                     "(или задайте переменную AD_CHANNEL_ID на хостинге). Пока канала нет — работает ручной режим.")
     else:
         lines.append("✋ <b>Ручной режим</b>: после оплаты бот присылает вам карточку, пост публикуете вы и "
                      "присылаете мне ссылку — я отправлю её покупателю со сроком. (/auto — переключить)")
@@ -260,6 +263,7 @@ def menu_kb() -> types.InlineKeyboardMarkup:
                                                        else "⏳ ждёт вашу ссылку")
         rows.append([(f"{e.get('buyer') or '?'} #{e['order_id']} · {line[:28]}", f"ad:card:{e['order_id']}")])
     rows.append([(f"{'🟢' if pc.active() else '🔴'} Автопубликация", "ad:m:auto"), ("🔄 Проверить канал", "ap:check")])
+    rows.append([(f"📡 Канал: {pc.channel_id or 'не задан'}", "ad:m:chan")])
     if pc.active():
         rows.append([(f"🔎 Проверка: {'вкл' if pc.require_approval else 'выкл'}", "ad:m:appr"),
                      (f"🗑 Удаление: {'вкл' if pc.delete_after_expiry else 'выкл'}", "ad:m:del")])
@@ -350,6 +354,14 @@ async def ad_menu_action(c: types.CallbackQuery, state: FSMContext) -> None:
         config_manager.save()
         await ad_texts(c, state)
         return
+    elif act == "chan":
+        await state.set_state(AdStates.channel)
+        await c.message.answer(
+            "📡 <b>Канал для рекламы</b>\n\nПерешлите сюда любое сообщение из канала — я возьму его ID сам.\n"
+            "Или пришлите ID вида <code>-1001234567890</code> (число из ссылки t.me/c/<b>1234567890</b>/5 тоже подойдёт).\n\n"
+            "Бот должен быть администратором канала с правами публиковать, удалять и закреплять сообщения.",
+            reply_markup=_kb([[("❌ Отмена", "ad:menu")]]))
+        await c.answer(); return
     elif act in ("tpl", "footer", "prompt"):
         await state.set_state(AdStates.template)
         await state.update_data(what=act)
@@ -366,6 +378,39 @@ async def ad_menu_action(c: types.CallbackQuery, state: FSMContext) -> None:
         await c.answer(); return
     config_manager.save()
     await ad_menu(c, state)
+
+
+def channel_from_message(msg: types.Message):
+    """ID канала из пересланного сообщения или из текста («-100…», «123…», ссылка t.me/c/123/5)."""
+    origin = getattr(msg, "forward_origin", None)
+    chat = getattr(origin, "chat", None) or getattr(msg, "forward_from_chat", None)
+    if chat is not None and getattr(chat, "type", "") == "channel":
+        return int(chat.id)
+    t = (msg.text or "").strip()
+    m = re.search(r"t\.me/c/(\d+)", t) or re.fullmatch(r"(-?\d{5,20})", t)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return n if n < 0 else int(f"-100{n}")
+
+
+@router.message(AdStates.channel)
+async def ad_channel_in(msg: types.Message, state: FSMContext) -> None:
+    if not (msg.from_user and is_admin(msg.from_user.id)):
+        return
+    cid = channel_from_message(msg)
+    if cid is None:
+        await msg.answer("❌ Не похоже на канал. Перешлите сообщение именно из канала или пришлите ID вида "
+                         "<code>-1001234567890</code>.", reply_markup=_kb([[("❌ Отмена", "ad:menu")]]))
+        return
+    from modules import ad_autopost as ap
+    config_manager.settings.ad_post.channel_id = cid
+    config_manager.save()
+    await state.clear()
+    ap._channel_cache.update(ts=0, ok=False, msg="")
+    ok, info = await ap.channel_status(force=True)
+    await msg.answer(f"✅ Канал сохранён: <code>{cid}</code>\n{html.escape(info)}\n\n" + menu_text(),
+                     reply_markup=menu_kb())
 
 
 @router.message(AdStates.template, F.text)

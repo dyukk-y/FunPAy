@@ -176,6 +176,19 @@ def apply_env_overrides(logger=None) -> bool:
 
     # Автономная работа (решения владельца): новое значение переменной главнее меню
     au = s.autonomy
+    # Канал рекламы (дефект 16): AD_CHANNEL_ID=-100… (ID канала, куда бот публикует посты)
+    raw = _env("AD_CHANNEL_ID")
+    if fresh("AD_CHANNEL_ID", raw):
+        try:
+            cid = int(raw.strip())
+            if cid > 0:
+                cid = int(f"-100{cid}")          # прислали «2120185316» из ссылки t.me/c/… — приводим к -100…
+            config_manager.settings.ad_post.channel_id = cid
+            log(f"[env] AD_CHANNEL_ID → {cid}")
+            changed = True
+        except ValueError:
+            log(f"[env] AD_CHANNEL_ID={raw!r} не похоже на ID канала (-100…) — пропускаю")
+
     for var, field, kind in (("REFUND_AUTO", "refund_auto", bool), ("REFUND_MAX_ORDER_RUB", "refund_max_order_rub", int),
                              ("REFUND_MAX_DAY_RUB", "refund_max_day_rub", int),
                              ("SILENT_BUYER_REFUND_H", "silent_buyer_refund_h", int),

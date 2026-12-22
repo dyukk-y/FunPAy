@@ -66,9 +66,12 @@ async def edit_cancel(c: types.CallbackQuery, state: FSMContext) -> None:
         await c.message.delete()
     except Exception:
         pass
-    # Отправляем главное меню (или конкретный раздел)
-    text = "❌ Редактирование отменено."
-    await c.message.answer(text)
+    # Кнопка «назад» — в раздел, откуда начали редактирование
+    kb = None
+    if back_cb:
+        kb = types.InlineKeyboardMarkup(inline_keyboard=[[
+            types.InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)]])
+    await c.message.answer("❌ Редактирование отменено.", reply_markup=kb)
     await c.answer()
 
 def main_text() -> str:
