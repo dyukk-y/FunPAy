@@ -171,13 +171,20 @@ def _find_lot_for_order(order) -> Tuple[Optional[str], Optional[dict]]:
 # Дедупликация выданных заказов
 # ──────────────────────────────────────────────────────────────────────────────
 
+_DELIVERED_DOC = None
+
+
+def _delivered_doc():
+    global _DELIVERED_DOC
+    if _DELIVERED_DOC is None:
+        from core.state_db import JsonDoc
+        _DELIVERED_DOC = JsonDoc(lambda: DELIVERED_ORDERS_PATH, list)   # data/state.db, «delivered_orders»
+    return _DELIVERED_DOC
+
+
 def _load_delivered() -> List[str]:
-    if not DELIVERED_ORDERS_PATH.exists():
-        return []
-    try:
-        return list(json.loads(DELIVERED_ORDERS_PATH.read_text(encoding="utf-8")))
-    except Exception:
-        return []
+    """Выданные заказы. База не читается → StorageError: выдачу не делаем, чем выдать дважды."""
+    return list(_delivered_doc().load())
 
 
 def _is_delivered(order_id: str) -> bool:
@@ -191,10 +198,7 @@ def _mark_delivered(order_id: str) -> None:
     ids.append(order_id)
     if len(ids) > _DELIVERED_CAP:
         ids = ids[-_DELIVERED_CAP:]
-    try:
-        _atomic_write_text(DELIVERED_ORDERS_PATH, json.dumps(ids))
-    except Exception as e:
-        logger.debug(f"_mark_delivered: {e}")
+    _delivered_doc().save(ids)
 
 
 def _load_notified() -> set:

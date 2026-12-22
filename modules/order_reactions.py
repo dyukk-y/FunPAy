@@ -104,7 +104,6 @@ async def _ask_review_later(client, chat_id: int, text: str, delay: int,
 # Автоответ сразу после оплаты (форк): «Присылайте текст рекламы на …»
 # ──────────────────────────────────────────────────────────────────────────────
 
-import json as _json
 import time as _time
 from pathlib import Path as _Path
 
@@ -112,24 +111,27 @@ _PAID_DONE_PATH = _Path(__file__).resolve().parent.parent / "data" / "paid_repli
 _paid_lock = asyncio.Lock()
 
 
+_PAID_DOC = None
+
+
+def _paid_doc():
+    global _PAID_DOC
+    if _PAID_DOC is None:
+        from core.state_db import JsonDoc
+        _PAID_DOC = JsonDoc(lambda: _PAID_DONE_PATH)   # data/state.db, документ «paid_replied»
+    return _PAID_DOC
+
+
 def _load_paid_done() -> dict:
-    try:
-        return _json.loads(_PAID_DONE_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    """Отметки «уже ответил». База не читается → StorageError: лучше не ответить, чем ответить дважды."""
+    return _paid_doc().load()
 
 
 def _save_paid_done(d: dict) -> None:
-    try:
-        # храним последние 3000 заказов
-        if len(d) > 3000:
-            d = dict(sorted(d.items(), key=lambda kv: kv[1])[-3000:])
-        _PAID_DONE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _PAID_DONE_PATH.with_suffix(".tmp")
-        tmp.write_text(_json.dumps(d), encoding="utf-8")
-        tmp.replace(_PAID_DONE_PATH)
-    except Exception as e:
-        logger.debug(f"paid_reply: не удалось сохранить: {e}")
+    # храним последние 3000 заказов
+    if len(d) > 3000:
+        d = dict(sorted(d.items(), key=lambda kv: kv[1])[-3000:])
+    _paid_doc().save(d)
 
 
 async def _first_time(kind: str, order_id: str) -> bool:

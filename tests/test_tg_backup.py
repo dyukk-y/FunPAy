@@ -57,7 +57,10 @@ def test_backup_and_restore(tmp_path, monkeypatch):
     ad.update("A1", buyer="Vasya")
     assert asyncio.run(b.upload()) and bot.calls[-1] == "edit"          # правится то же сообщение
 
-    (tmp_path / "ad.json").unlink()                                      # хостинг стёр data/
+    from core import state_db                                            # хостинг стёр data/
+    state_db.close_all()
+    for f in tmp_path.glob("state.db*"):
+        f.unlink()
     monkeypatch.setattr(b, "_msg_id", None)
     assert asyncio.run(b.restore_if_needed()) == 1
     e = ad.get("A1")

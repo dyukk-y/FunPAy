@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import html
-import json
-import os
 import re
 import threading
 import time
@@ -48,11 +46,20 @@ def cfg():
 # Хранилище
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _store():
+    from core.state_db import JsonDoc
+    global _DOC
+    if _DOC is None:
+        _DOC = JsonDoc(lambda: STATE_PATH)      # data/state.db, документ «ad_orders» (дефект 4)
+    return _DOC
+
+
+_DOC = None
+
+
 def _load() -> Dict[str, dict]:
-    try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    """Все заказы. База не читается → StorageError (а не {} — иначе сохранение стёрло бы заказы)."""
+    return _store().load()
 
 
 def _keep(v: dict, cutoff: float) -> bool:
@@ -66,15 +73,12 @@ def _keep(v: dict, cutoff: float) -> bool:
 def _save(d: Dict[str, dict]) -> None:
     cutoff = time.time() - KEEP_DAYS * 86400
     d = {k: v for k, v in d.items() if _keep(v, cutoff)}
+    _store().save(d)             # одна транзакция SQLite; не вышло — исключение, а не тихая потеря
     try:
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, STATE_PATH)
         from utils import tg_backup
         tg_backup.mark_dirty()   # копия в Telegram — на случай, если хостинг сотрёт data/
-    except Exception as e:
-        logger.warning(f"ad_orders: не удалось сохранить: {e}")
+    except Exception:
+        pass
 
 
 def get(order_id: str) -> Optional[dict]:
