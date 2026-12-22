@@ -383,13 +383,23 @@ def _main_safe() -> None:
             if total > 1:
                 logger.info(f"Мультиаккаунт: подключено {ok_count} из {total} аккаунтов.")
             if not ok_count:
-                logger.error("Ни один FunPay-аккаунт не подключился.")
+                # Бот не стоит без FunPay: аккаунты переподключаются в фоне (10 с → 10 мин, без
+                # ограничения попыток) — core/funpay_client.FunPayAccountsManager._reconnect_forever
+                logger.error("Ни один FunPay-аккаунт не подключился — переподключаюсь в фоне.")
                 try:
                     from bot.handlers.golden_key import notify_funpay_down
                     await notify_funpay_down(results[0][2] if results else "")
                 except Exception as e:
                     logger.debug(f"notify_funpay_down: {e}")
+
+                async def _late_connect(_cl) -> None:
+                    event_bus.unsubscribe("funpay_connected", _late_connect)
+                    await _after_funpay_connected()
+                event_bus.subscribe("funpay_connected", _late_connect)
                 return
+            await _after_funpay_connected()
+
+        async def _after_funpay_connected() -> None:
             loop = asyncio.get_event_loop()
 
             # Дозаполняем названия лотов для сопоставления автовыдачи

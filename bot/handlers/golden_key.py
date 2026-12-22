@@ -210,9 +210,26 @@ async def gk_cancel(c: types.CallbackQuery, state: FSMContext) -> None:
     await c.answer()
 
 
+_down_notified = False
+
+
+def is_auth_problem(reason: str) -> bool:
+    """FunPay не принимает golden_key (или его нет) — это решает только человек.
+    Обрыв связи / недоступность FunPay бот переживает сам (переподключение в фоне)."""
+    t = (reason or "").lower()
+    return (not t or "golden_key" in t or "unauthorized" in t or "не принимает" in t
+            or "не задан" in t or "разлогинил" in t)
+
+
 async def notify_funpay_down(reason: str = "") -> None:
-    """Сообщение админам с кнопкой смены ключа (если FunPay не подключился)."""
+    """Сообщение админам с кнопкой смены ключа (если FunPay не принимает golden_key)."""
+    global _down_notified
     from modules.notifications import _send_to_all
+    if not is_auth_problem(reason):
+        from utils.logger import logger
+        logger.warning(f"FunPay недоступен ({reason[:150]}) — переподключаюсь сам, владельца не беспокою")
+        return
+    _down_notified = True
     text = "⚠️ <b>FunPay не подключён.</b>"
     if reason:
         text += f"\n\n{html.escape(reason[:500])}"
