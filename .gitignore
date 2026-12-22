@@ -77,3 +77,6 @@ Thumbs.db
 .ruff_cache/
 htmlcov/
 .coverage
+
+# Обновление: скачанная версия, копии для отката, состояние (utils/update_guard.py)
+.update/

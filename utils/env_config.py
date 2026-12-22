@@ -189,6 +189,12 @@ def apply_env_overrides(logger=None) -> bool:
         except ValueError:
             log(f"[env] AD_CHANNEL_ID={raw!r} не похоже на ID канала (-100…) — пропускаю")
 
+    raw = _env("UPDATE_AUTO")
+    if fresh("UPDATE_AUTO", raw):
+        config_manager.settings.update.auto = raw.lower() in ("1", "yes", "true", "да", "on", "y")
+        log(f"[env] UPDATE_AUTO → {config_manager.settings.update.auto}")
+        changed = True
+
     for var, field, kind in (("REFUND_AUTO", "refund_auto", bool), ("REFUND_MAX_ORDER_RUB", "refund_max_order_rub", int),
                              ("REFUND_MAX_DAY_RUB", "refund_max_day_rub", int),
                              ("SILENT_BUYER_REFUND_H", "silent_buyer_refund_h", int),

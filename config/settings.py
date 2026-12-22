@@ -243,10 +243,14 @@ class AISettings(BaseModel):
 
 
 class UpdateSettings(BaseModel):
-    """Обновление бота с GitHub (команда /update)."""
+    """Обновление бота с GitHub: /update — вручную (ветка), auto — релизы ночью. Всегда с проверкой
+    и откатом (utils/updater.py, utils/update_guard.py)."""
     enabled: bool = True
     repo: str = "dyukk-y/FunPAy"                 # owner/repo на GitHub (твой форк; оригинал — PaltoProjects/PaltoFunPayBot)
     branch: str = "main"                          # ветка для обновлений
+    auto: bool = True                             # сам ставить новые РЕЛИЗЫ GitHub с зелёным CI (UPDATE_AUTO)
+    auto_from: int = 3                            # окно автоустановки по МСК: с 3:00…
+    auto_to: int = 6                              # …до 6:00
 
 
 class PluginsSettings(BaseModel):

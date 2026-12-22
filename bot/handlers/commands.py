@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import os
 import platform
 from datetime import datetime
@@ -369,69 +370,95 @@ def _fmt_file_list(paths: list[str], limit: int = 30) -> str:
     return lines
 
 
+def _fmt_update_state() -> str:
+    from utils import update_guard
+    st = update_guard.load()
+    lines = []
+    if st.get("installed_label"):
+        lines.append(f"Установлено обновлением: <b>{html.escape(str(st['installed_label']))}</b>")
+    ph = st.get("phase")
+    if ph == "observing":
+        lines.append("🔄 Идёт 10-минутное наблюдение за новой версией.")
+    elif ph in ("rolled_back", "failed") and st.get("reason"):
+        lines.append(f"↩️ Последнее обновление {html.escape(str(st.get('label')))} не встало: "
+                     f"{html.escape(str(st['reason'])[:300])}")
+    return "\n".join(lines)
+
+
 @router.message(Command("check_updates"))
 async def cmd_check_updates(msg: types.Message) -> None:
     if not _ensure(msg):
         return
     from utils import updater
-
-    wait = await msg.answer(
-        f"🔄 Текущая версия: <b>{config_manager.settings.version}</b>\n\n"
-        f"Проверяю обновления на GitHub…"
-    )
-    changed, err = await asyncio.get_event_loop().run_in_executor(None, updater.check_only)
-    if err:
-        await wait.edit_text(f"❌ Не удалось проверить обновления:\n<code>{err}</code>")
+    u = config_manager.settings.update
+    wait = await msg.answer(f"🔄 Текущая версия: <b>{config_manager.settings.version}</b>\n\nПроверяю GitHub…")
+    loop = asyncio.get_running_loop()
+    rel, rel_err = await loop.run_in_executor(None, updater.latest_release)
+    sha, err = await loop.run_in_executor(None, updater.branch_head)
+    parts = [f"🔄 Текущая версия: <b>{config_manager.settings.version}</b>"]
+    state = _fmt_update_state()
+    if state:
+        parts.append(state)
+    if rel:
+        parts.append(f"🏷 Последний релиз: <b>{html.escape(rel['tag'])}</b> — "
+                     + ("ставится сам ночью (3:00–6:00 МСК), если проверки CI зелёные" if u.auto
+                        else "автоустановка выключена"))
+    elif rel_err:
+        parts.append(f"🏷 Релизы: не проверил ({html.escape(rel_err)})")
+    else:
+        parts.append("🏷 Релизов пока нет — автоустановка ждёт первый релиз.")
+    if err or not sha:
+        parts.append(f"❌ Ветка {html.escape(u.branch)}: {html.escape(err or 'нет ответа')}")
+        await wait.edit_text("\n".join(parts))
         return
-    if not changed:
-        await wait.edit_text("✅ У вас актуальная версия — обновлять нечего.")
-        return
-    await wait.edit_text(
-        f"📦 Доступно обновление: <b>{len(changed)}</b> файл(ов).\n\n"
-        f"{_fmt_file_list(changed)}\n\n"
-        f"Чтобы установить — выполните /update"
-    )
+    changed, cerr = await loop.run_in_executor(None, updater.check_only, sha)
+    ci, ci_detail = await loop.run_in_executor(None, updater.ci_state, sha)
+    if cerr:
+        parts.append(f"❌ Не удалось сравнить файлы: <code>{html.escape(cerr)}</code>")
+    elif not changed:
+        parts.append(f"✅ Код совпадает с веткой {html.escape(u.branch)} — обновлять нечего.")
+    else:
+        mark = {"green": "✅", "pending": "⏳", "red": "❌", "none": "⚠️"}.get(ci, "⚠️")
+        parts.append(f"📦 В ветке {html.escape(u.branch)} изменено файлов: <b>{len(changed)}</b>\n"
+                     f"{_fmt_file_list(changed, 15)}\n\nПроверки CI: {mark} {html.escape(ci_detail)}")
+        parts.append("Установить: /update (проверка, переключение, 10 минут наблюдения, откат при сбое)"
+                     if ci == "green" else "Установка станет доступна, когда проверки CI пройдут.")
+    await wait.edit_text("\n".join(parts))
 
 
 # ─── /update ───────────────────────────────────────────────────────────────────
 
 @router.message(Command("update"))
 async def cmd_update(msg: types.Message) -> None:
+    """Последний коммит ветки — только с зелёным CI; /update force — без проверки CI
+    (пробный запуск, наблюдение и откат остаются)."""
     if not is_admin(msg.from_user.id):
         await msg.answer("⛔ Только для админов.")
         return
-
     from utils import updater
-
     if not config_manager.settings.update.enabled:
         await msg.answer("⚠️ Обновления отключены в настройках.")
         return
-
-    wait = await msg.answer("⬇️ Скачиваю и применяю обновление… Это может занять минуту.")
-    result = await asyncio.get_event_loop().run_in_executor(None, updater.perform_update)
-
-    if result.get("error"):
-        await wait.edit_text(f"❌ Обновление не выполнено:\n<code>{result['error']}</code>")
+    force = "force" in (msg.text or "").lower().split()[1:]
+    wait = await msg.answer("🔄 Проверяю последнюю версию на GitHub…")
+    loop = asyncio.get_running_loop()
+    sha, err = await loop.run_in_executor(None, updater.branch_head)
+    if err or not sha:
+        await wait.edit_text(f"❌ Обновление не выполнено:\n<code>{html.escape(err or 'нет ответа GitHub')}</code>")
         return
-
-    updated = result.get("updated", [])
-    failed = result.get("failed", [])
-    deleted = result.get("deleted", [])
-
-    if not updated and not deleted:
-        await wait.edit_text("✅ Обновлять было нечего — у вас актуальная версия.")
+    ci, detail = await loop.run_in_executor(None, updater.ci_state, sha)
+    if ci != updater.GREEN and not force:
+        hint = {"pending": "Проверки ещё идут — повторите /update через пару минут.",
+                "red": "Эта версия не прошла проверки — ставить её небезопасно.",
+                "none": "Проверок нет. Поставить всё равно: /update force (пробный запуск и откат при сбое останутся)."}
+        await wait.edit_text(f"⏸ Не обновляю: {html.escape(detail)}\n{hint.get(ci, '')}")
         return
-
-    parts = [
-        f"✅ Обновление установлено.",
-        f"Обновлено: <b>{len(updated)}</b>, удалено: <b>{len(deleted)}</b>, ошибок: <b>{len(failed)}</b>.",
-    ]
-    if updated:
-        parts.append("\n<b>Обновлённые файлы:</b>\n" + _fmt_file_list(updated))
-    if failed:
-        parts.append("\n<b>⚠️ Не удалось скачать:</b>\n" + _fmt_file_list(failed))
-    parts.append("\n♻️ Чтобы изменения вступили в силу — выполните /restart")
-    await wait.edit_text("\n".join(parts))
+    label = f"{config_manager.settings.update.branch}@{sha[:7]}"
+    await wait.edit_text(f"⬇️ Скачиваю {html.escape(label)} в отдельную папку и сверяю с GitHub… "
+                         "Если сейчас идёт публикация или выдача — дождусь её окончания (до 10 минут).")
+    status, text = await updater.update_to(sha, label, manual=True)
+    icon = {"staged": "✅", "uptodate": "✅", "busy": "⏸", "error": "❌"}.get(status, "ℹ️")
+    await wait.edit_text(f"{icon} {html.escape(text)}")
 
 
 # ─── /plugins ────────────────────────────────────────────────────────────────

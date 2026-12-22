@@ -12,3 +12,4 @@ data/delivery_files
 *.bat
 data/*.db-shm
 data/*.db-wal
+.update
