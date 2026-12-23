@@ -47,8 +47,19 @@ def _load_pending() -> dict:
         return {}
 
 
+PENDING_KEEP_SEC = 7 * 24 * 3600   # вопрос без ответа неделю — уже не висящий чат, а история
+
+
 def _save_pending(data: dict) -> None:
-    PENDING_PATH.write_text(json.dumps(data), encoding="utf-8")
+    """Через временный файл: сбой посреди записи не обнуляет список висящих чатов. Записи старше недели
+    (ИИ сдался, а продавец так и не ответил) выбрасываются — файл не растёт месяцами."""
+    import os
+    cutoff = time.time() - PENDING_KEEP_SEC
+    for k in [k for k, v in data.items() if float((v or {}).get("ts", 0) or 0) < cutoff]:
+        data.pop(k, None)
+    tmp = PENDING_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, PENDING_PATH)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -223,6 +234,40 @@ async def shadow_answer(chat_id, username: str, question: str) -> None:
 # Фоновый цикл: проверяем висящие чаты
 # ──────────────────────────────────────────────────────────────────────────────
 
+AI_TRIES = 3                 # столько раз спрашиваем ИИ про одно сообщение (ИИ не ответил)
+RETRY_BASE_SEC = 300         # пауза перед повтором: 5, 10, 20 … мин, не больше часа
+GIVE_UP_SEC = 24 * 3600      # готовый ответ не ушёл за сутки — уже не к месту
+
+
+async def _retry_later(chat_id_str: str, ts, answer: Optional[str]) -> None:
+    """Ответ не получился (ИИ молчит) или не ушёл (FunPay не принял). Раньше тот же чат повторялся каждую
+    минуту — новый запрос к ИИ и новая строка в сводке. Теперь: пауза с удвоением; готовый ответ
+    запоминается и потом только переотправляется; ИИ спрашиваем не больше AI_TRIES раз."""
+    async with _pending_lock:
+        pending = _load_pending()
+        d = pending.get(chat_id_str)
+        if not d or d.get("ts") != ts:          # покупатель уже написал новое — начнём заново
+            return
+        now = time.time()
+        if answer:
+            d["ai_answer"] = answer
+            d["send_tries"] = int(d.get("send_tries", 0)) + 1
+            n = d["send_tries"]
+            give_up = now - float(ts or now) > GIVE_UP_SEC
+        else:
+            d["ai_tries"] = int(d.get("ai_tries", 0)) + 1
+            n = d["ai_tries"]
+            give_up = n >= AI_TRIES
+        if give_up:
+            d["ai_replied"] = True
+            d["ai_gave_up"] = True
+            logger.warning(f"ИИ: чат {chat_id_str} — " + ("ответ так и не ушёл, бросаю" if answer
+                                                          else f"ИИ не ответил {n} раза, вопрос остаётся вам"))
+        else:
+            d["ai_next"] = now + min(3600, RETRY_BASE_SEC * 2 ** (n - 1))
+        _save_pending(pending)
+
+
 class AIAssistant:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
@@ -266,6 +311,7 @@ class AIAssistant:
             (chat_id_str, data)
             for chat_id_str, data in pending.items()
             if not data.get("ai_replied") and (now - data.get("ts", now)) >= threshold
+            and now >= float(data.get("ai_next", 0) or 0)
         ]
 
         if not candidates:
@@ -282,28 +328,33 @@ class AIAssistant:
                         pending[chat_id_str]["ai_replied"] = True
                         _save_pending(pending)
                 continue
-            if _autonomy():
-                answer = await answer_from_data(chat_id_str, data.get("username", ""), data.get("text", ""))
-            else:
-                answer = await self._ask_llm(
-                    cfg.provider, cfg.api_key, cfg.model,
-                    cfg.auto_reply_instruction,
-                    data.get("username", ""),
-                    data.get("text", ""),
-                )
+            answer = data.get("ai_answer")          # ответ уже есть, не ушёл — повторяем отправку без ИИ
             if not answer:
+                if _autonomy():
+                    answer = await answer_from_data(chat_id_str, data.get("username", ""), data.get("text", ""))
+                else:
+                    answer = await self._ask_llm(
+                        cfg.provider, cfg.api_key, cfg.model,
+                        cfg.auto_reply_instruction,
+                        data.get("username", ""),
+                        data.get("text", ""),
+                    )
+            if not answer:
+                await _retry_later(chat_id_str, data.get("ts"), None)
                 continue
 
             client = accounts_manager.get(data.get("acc")) or accounts_manager.active()
             sent = await client.asend_message(int(chat_id_str), answer)
-            if sent:
-                # Шаг 3: обновляем только этот чат под блокировкой
-                async with _pending_lock:
-                    pending = _load_pending()
-                    if chat_id_str in pending:
-                        pending[chat_id_str]["ai_replied"] = True
-                        _save_pending(pending)
-                logger.info(f"AI ответил в чат {chat_id_str}")
+            if not sent:
+                await _retry_later(chat_id_str, data.get("ts"), answer)
+                continue
+            # Шаг 3: обновляем только этот чат под блокировкой
+            async with _pending_lock:
+                pending = _load_pending()
+                if chat_id_str in pending:
+                    pending[chat_id_str]["ai_replied"] = True
+                    _save_pending(pending)
+            logger.info(f"AI ответил в чат {chat_id_str}")
 
     @staticmethod
     async def _ask_llm(
