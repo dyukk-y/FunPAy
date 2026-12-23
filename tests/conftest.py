@@ -36,6 +36,11 @@ def _isolated_state(tmp_path, monkeypatch):
         return None
     monkeypatch.setattr(moderation, "resolve", lambda url: (url, None, ""))
     monkeypatch.setattr(moderation, "_ask_ai", _no_ai)
+    # Предохранитель (раздел 4.8): у каждого теста свой; в старых тестах «FunPay лежит 72 ч» — выключен,
+    # его проверяют отдельные тесты (tests/test_selfcheck.py)
+    from core import breaker
+    breaker.reset()
+    monkeypatch.setattr(breaker, "THRESHOLD", 10 ** 9)
     yield
     state_db.close_all()
     # Автомат состояний: ни один сценарий не должен делать запрещённых переходов

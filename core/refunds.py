@@ -69,6 +69,15 @@ async def refund(order_id: str, acc: int, amount, reason: str, kind: str) -> str
     rub = to_rub(amount)
     if not await decisions.decide(order_id, f"refund:{kind}", f"{reason} ({rub:g} ₽)"):
         return SHADOW
+    try:
+        from modules import ad_autopost, ad_orders
+        chat = str((ad_orders.get(order_id) or {}).get("chat_id") or "")
+        if chat and ad_autopost.chat_held(chat):
+            # Раздел 6, случай 2: по чату идёт спор/пишет модератор — необратимое только после владельца
+            decisions.log(order_id, "refund:held_dispute", "по чату спор — возврат ждёт решения владельца")
+            return OWNER
+    except Exception as e:
+        logger.debug(f"refunds: проверка спора: {e}")
     au = _cfg()
     why_owner = ""
     if not au.refund_auto:
@@ -111,12 +120,15 @@ async def ask_owner(order_id: str, acc: int, rub: float, reason: str, why: str) 
     db.kv_set(flag, {"acc": acc or 0, "amount": rub, "reason": reason, "ts": time.time()})
     try:
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-        from modules.notifications import _send_to_all
+
+        from core import alerts
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text=f"↩️ Вернуть {rub:g} ₽", callback_data=f"rf:do:{order_id}"),
             InlineKeyboardButton(text="Не возвращать", callback_data=f"rf:no:{order_id}")]])
-        await _send_to_all(f"↩️ <b>Нужен возврат по заказу #{html.escape(order_id)}</b> — {rub:g} ₽\n"
-                           f"Причина: {html.escape(reason)}\nСам не вернул: {html.escape(why)}.", kb)
+        await alerts.call_owner(alerts.REFUND_LIMIT,
+                                f"↩️ <b>Нужен возврат по заказу #{html.escape(order_id)}</b> — {rub:g} ₽\n"
+                                f"Причина: {html.escape(reason)}\nСам не вернул: {html.escape(why)}.",
+                                kb, key=order_id, order_id=order_id)
     except Exception as e:
         logger.warning(f"refunds: сообщение владельцу: {e}")
 

@@ -26,6 +26,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install --no-deps -r requirements-security.txt
 
       - name: Run canary against live funpay.com
         run: python tests/canary_funpay.py

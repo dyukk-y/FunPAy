@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 
 from utils.logger import logger
 
@@ -22,6 +23,8 @@ def bot_commands():
         BotCommand(command="auto", description="🤖 автоматический режим"),
         BotCommand(command="manual", description="✋ ручной режим"),
         BotCommand(command="ads", description="реклама: заказы и канал"),
+        BotCommand(command="digest", description="📰 сводка за сутки"),
+        BotCommand(command="health", description="🩺 самопроверка"),
         BotCommand(command="sales", description="автоответы и обучение"),
         BotCommand(command="lots", description="тексты и цены лотов"),
         BotCommand(command="golden_key", description="обновить golden_key"),
@@ -44,6 +47,9 @@ def import_event_modules() -> None:
     import modules.sales_brain         # noqa: F401  — анализ переписки и автопродажи
     from core import refunds           # noqa: F401  — исполнитель возвратов в очереди
     from core import sales_ledger      # noqa: F401  — учёт закрытых заказов для счётчика
+    from core import digest            # noqa: F401  — учёт продаж для ежедневной сводки
+    from core import alerts
+    alerts.install()                   # раздел 6: вызов «golden_key» снимается, когда FunPay подключился
 
 
 async def start_background_modules() -> None:
@@ -117,6 +123,11 @@ async def start_funpay_if_configured() -> None:
 
 async def after_funpay_connected() -> None:
     loop = asyncio.get_event_loop()
+    try:
+        from core import alerts
+        await alerts.resolve(alerts.GOLDEN_KEY, why="FunPay подключился")
+    except Exception as e:
+        logger.debug(f"alerts: {e}")
 
     # Дозаполняем названия лотов для сопоставления автовыдачи
     # (старые конфиги без match_text). В фоне, чтобы не тормозить старт.
@@ -257,6 +268,12 @@ async def start_after_telegram(bot) -> None:
         updater.start()   # наблюдение 10 минут после обновления и автоустановка релизов
     except Exception as e:
         logger.warning(f"updater: {e}")
+    try:
+        from core import digest, selfcheck
+        digest.start()     # ежедневная сводка в DIGEST_AT (раздел 6)
+        selfcheck.start()  # раз в час: разбор FunPay, место/память, права в канале (раздел 4.8)
+    except Exception as e:
+        logger.warning(f"digest/selfcheck: {e}")
 
 
 app_tasks: list = []
@@ -269,8 +286,19 @@ async def report_last_crash() -> None:
         report = health.pop_crash_report()
         if report:
             logger.warning(report.replace("<b>", "").replace("</b>", ""))
-            from modules.notifications import _send_to_all
-            await _send_to_all(report)
+            from core import alerts
+            from core.state_db import default_db
+            db = default_db()
+            now = time.time()
+            crashes = [t for t in (db.kv_get("crash_times") or []) if now - float(t) < 3600] + [now]
+            db.kv_set("crash_times", crashes[-10:])
+            if len(crashes) >= 3:
+                # Раздел 6, случай 6: падает раз за разом (обычно — не хватает памяти на тарифе)
+                await alerts.call_owner(alerts.RESOURCES, report + f"\n\nЗа последний час — {len(crashes)} аварийных "
+                                        "остановки. Скорее всего, не хватает памяти: перейдите на тариф с большим "
+                                        "объёмом или выключите лишние модули.", key="crash")
+            else:
+                await alerts.inform(report, kind="crash")
     except Exception as e:
         logger.warning(f"Не удалось отправить отчёт о сбое: {e}")
 
@@ -353,6 +381,7 @@ SELFTEST_MODULES = (
     "modules.work_mode", "modules.lot_texts", "modules.ai_assistant", "modules.auto_lift",
     "modules.online_keeper", "modules.auto_deactivation", "modules.auto_withdraw", "modules.anti_dumping",
     "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
+    "core.alerts", "core.breaker", "core.digest", "core.selfcheck", "bot.handlers.alerts",
     "plugins.manager",
 )
 

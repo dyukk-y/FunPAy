@@ -398,7 +398,7 @@ async def channel_status(force: bool = False) -> Tuple[bool, str]:
         return _channel_cache["ok"], _channel_cache["msg"]
     bot = _bot()
     c = cfg()
-    ok, msg = False, ""
+    ok, msg, definite = False, "", False
     if bot is None:
         return False, "Telegram-бот ещё не запущен"
     try:
@@ -434,11 +434,61 @@ async def channel_status(force: bool = False) -> Tuple[bool, str]:
         if ok and not uname:
             msg += (" · канал без публичной ссылки: ссылки на посты (t.me/c/…) откроются только у подписчиков — "
                     "лучше задать каналу @username")
+        definite = True
     except Exception as e:
         msg = (f"⚠️ Нет доступа к каналу {c.channel_id}: добавьте бота в канал администратором "
                f"с правом публикации ({type(e).__name__})")
-    _channel_cache.update(ts=time.time(), ok=ok, msg=msg)
+        # Ответ Telegram «нет доступа / не найден» — точно права; сеть/таймаут — нет (не тревожим владельца)
+        definite = type(e).__name__ in ("TelegramForbiddenError", "TelegramBadRequest", "TelegramNotFound",
+                                        "TelegramUnauthorizedError")
+    _channel_cache.update(ts=time.time(), ok=ok, msg=msg, definite=definite)
+    _spawn_watch(ok, definite, msg)
     return ok, msg
+
+
+def _spawn_watch(ok: bool, definite: bool, msg: str) -> None:
+    try:
+        t = asyncio.get_running_loop().create_task(_channel_watch(ok, definite, msg))
+        _tasks.add(t)
+        t.add_done_callback(_tasks.discard)
+    except RuntimeError:
+        pass
+
+
+CHANNEL_DELAY_TEXT = ("Публикация задерживается по технической причине на стороне канала — опубликую, как только "
+                      "канал снова станет доступен, и сразу пришлю ссылку. Если ждать не хотите — напишите «отмена» 🙏")
+
+
+async def _channel_watch(ok: bool, definite: bool, msg: str) -> None:
+    """Раздел 6, случай 4: права в канале потеряны — вызов владельца, рекламные лоты на паузу,
+    покупателям в работе — предупреждение. Права вернулись — лоты обратно, вызов снят."""
+    try:
+        from core import alerts
+        if ok:
+            if alerts.is_active(alerts.CHANNEL):
+                await alerts.resolve(alerts.CHANNEL, why="права в канале восстановлены")
+            return
+        if not (definite and active() and ad_fsm._autonomy()):
+            return
+        first = not alerts.is_active(alerts.CHANNEL)
+        await alerts.call_owner(
+            alerts.CHANNEL,
+            f"{html.escape(msg)}\n\nБот не может публиковать рекламу. Пока прав нет:\n"
+            "• рекламные лоты выключены, чтобы новые покупатели не оплачивали то, что нельзя выполнить;\n"
+            "• покупателям, чьи посты ждут публикации, я написал, что она задерживается;\n"
+            "• остальное работает как обычно.\n\n"
+            "Верните боту права администратора («Публикация», «Редактирование», «Удаление») и нажмите кнопку — "
+            "лоты включу обратно сам.")
+        if first:
+            await alerts.pause_lots(alerts.CHANNEL)
+        for oid, e in list((ad._load() or {}).items()):
+            p = (e or {}).get("post") or {}
+            if p.get("stage") in (READY, QUEUED, APPROVAL, FAILED) and not p.get("channel_delay_told"):
+                p["channel_delay_told"] = True
+                _save_post(oid, p)
+                await ad._send_to_buyer(e, CHANNEL_DELAY_TEXT)
+    except Exception as ex:
+        logger.warning(f"ad_autopost: проверка прав в канале: {ex}")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1081,6 +1131,61 @@ async def _buyer_command(e: dict, message, text: str) -> bool:
     return False
 
 
+def _held() -> dict:
+    try:
+        v = ad._store().db().kv_get("held_chats", {})
+        return v if isinstance(v, dict) else {}
+    except Exception:
+        return {}
+
+
+def chat_held(chat_id: str) -> bool:
+    return bool(chat_id) and str(chat_id) in _held()
+
+
+def hold_chat(chat_id: str, why: str) -> List[str]:
+    """Раздел 6, случай 2: в чате спор / пишет модератор. Заказы этого чата — на паузу: бот не публикует
+    и не возвращает деньги, пока владелец не нажмёт «Разобрался». → какие заказы встали на паузу."""
+    if not chat_id:
+        return []
+    held = _held()
+    held[str(chat_id)] = {"since": time.time(), "why": why[:200]}
+    ad._store().db().kv_set("held_chats", held)
+    paused = []
+    now_ts = time.time()
+    for oid, e in list((ad._load() or {}).items()):
+        if str((e or {}).get("chat_id")) != str(chat_id):
+            continue
+        p = (e or {}).get("post") or {}
+        st = p.get("stage")
+        if not p or st in (PUBLISHED, CANCELLED, PAUSED, PUBLISHING):
+            continue
+        p.update(stage=PAUSED, prev_stage=st, stage_ts=now_ts, handoff="dispute")
+        _save_post(oid, p)
+        paused.append(oid)
+    if paused:
+        from core import decisions
+        decisions.log(None, "dispute_hold", f"чат {chat_id}: на паузе заказы {', '.join(paused)} ({why})")
+    return paused
+
+
+async def release_chat(chat_id: str) -> List[str]:
+    """Владелец разобрался со спором — заказы чата продолжаются с того места, где остановились."""
+    held = _held()
+    if held.pop(str(chat_id), None) is None:
+        return []
+    ad._store().db().kv_set("held_chats", held)
+    resumed = []
+    for oid, e in list((ad._load() or {}).items()):
+        p = (e or {}).get("post") or {}
+        if str((e or {}).get("chat_id")) == str(chat_id) and p.get("stage") == PAUSED and p.get("handoff") == "dispute":
+            p.pop("handoff", None)
+            _save_post(oid, p)
+            if await resume(oid):
+                resumed.append(oid)
+    return resumed
+
+
 async def resume(order_id: str) -> bool:
     """Вы решили не отменять — продолжаем с того места, где остановились."""
     e = ad.get(order_id)
@@ -1533,7 +1638,7 @@ async def _request_publish_locked(order_id: str, approved: bool, now: bool) -> N
             p.update(stage=APPROVAL, stage_ts=time.time())
             _save_post(order_id, p)
             await ad._send_to_buyer(e, "Спасибо! Пост передан на проверку — опубликую в ближайшее время 🙌")
-            await _notify_admin(_approval_card(e, p), _kb_approval(order_id))
+            await _notify_admin(_approval_card(e, p), _kb_approval(order_id), force=True)
             return
         if not now and not await _moderate(order_id, e, p):   # 🛡 проверка содержания (раздел 5)
             return
@@ -1550,6 +1655,20 @@ async def _request_publish_locked(order_id: str, approved: bool, now: bool) -> N
                     await ad._send_to_buyer(e, f"{head} {_fmt_ts(when)} по МСК — "
                                                f"{reason}. Я пришлю ссылку сразу после публикации.")
                     pass   # карточка заказа покажет «🕒 В очереди»
+                return
+        if not now:
+            from core import selfcheck
+            why = selfcheck.irreversible_blocked()
+            if why:
+                # Раздел 4.8: FunPay изменил страницу — новые публикации ждут (по таймеру очереди)
+                p.update(stage=QUEUED, publish_at=time.time() + 600, stage_ts=time.time())
+                tell = not p.get("delay_told")
+                p["delay_told"] = True
+                _save_post(order_id, p)
+                logger.warning(f"ad_autopost: #{order_id} — публикация ждёт: {why}")
+                if tell:
+                    await ad._send_to_buyer(e, "Публикация немного задерживается по технической причине — "
+                                               "опубликую, как только всё восстановится, и сразу пришлю ссылку 🙏")
                 return
         p.update(stage=PUBLISHING, stage_ts=time.time())
         _save_post(order_id, p)
@@ -2026,7 +2145,7 @@ async def _story_to_admin(order_id: str) -> None:
             + (f"<code>{html.escape(text[:3000])}</code>" if text else "(текста нет)"))
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
     await _notify_admin(card, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        text="🔗 Прислать ссылку на историю", callback_data=f"ad:link:{order_id}")]]))
+        text="🔗 Прислать ссылку на историю", callback_data=f"ad:link:{order_id}")]]), force=True)
     await _send_images_to_admins(p["images"], e.get("acc"))
 
 
@@ -2145,9 +2264,11 @@ async def _fail(order_id: str, reason: str, rights: bool = False) -> None:
             p["rights_told"] = True
             _save_post(order_id, p)
         nxt = int(ad_fsm.failed_pause(p["retries"]) // 60)
+        from core import alerts
         await _notify_admin(f"❌ <b>Пост по заказу #{order_id} не опубликован</b>\n{html.escape(reason)}\n\n"
                             f"{'Автоповторы закончились.' if last else f'Попробую ещё раз через {nxt} мин.'}",
-                            _kb_failed(order_id))
+                            _kb_failed(order_id), case=alerts.CHANNEL if rights else None,
+                            kind="publish_failed", order_id=order_id)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2235,8 +2356,11 @@ async def _cleanup_retry(order_id: str, kind: str, err: str) -> None:
             p.pop(k, None)
         _save_post(order_id, p)
         what = "удалить пост не вышло" if kind == "delete" else "открепить пост не вышло"
+        from core import alerts
         await _notify_admin(f"⚠️ Срок по заказу #{order_id} закончился, но {what} за 72 ч попыток: "
-                            f"{html.escape(err)}\nСделайте это вручную: {html.escape(p.get('link', ''))}", None)
+                            f"{html.escape(err)}\nСделайте это вручную: {html.escape(p.get('link', ''))}", None,
+                            case=alerts.CHANNEL if _rights_problem(err) else None, kind="cleanup_failed",
+                            order_id=order_id)
         return
     tries = int(p.get(f"{kind}_tries", 0)) + 1
     p[f"{kind}_tries"] = tries
@@ -2247,9 +2371,10 @@ async def _cleanup_retry(order_id: str, kind: str, err: str) -> None:
     _save_post(order_id, p)
     logger.warning(f"ad_autopost: #{order_id} — {kind} не удалось ({err}), повтор №{tries}")
     if alert:
+        from core import alerts
         await _notify_admin(f"⚠️ У бота нет прав в канале, чтобы {'удалить' if kind == 'delete' else 'открепить'} "
                             f"пост по заказу #{order_id}: {html.escape(err)}\nВключите боту права администратора "
-                            "(«Удаление» и «Закрепление»). Я продолжу пробовать сам.", None)
+                            "(«Удаление» и «Закрепление»). Я продолжу пробовать сам.", None, case=alerts.CHANNEL)
 
 
 async def set_pin(order_id: str, pin: bool) -> Tuple[bool, str]:
@@ -2337,7 +2462,7 @@ async def check_channel_on_start() -> None:
     await asyncio.sleep(5)
     ok, msg = await channel_status(force=True)
     logger.info(f"📣 {msg}")
-    if not ok:
+    if not ok and not ad_fsm._autonomy():      # в автономии о правах сообщает _channel_watch (раздел 6)
         await _notify_admin(
             f"{html.escape(msg)}\n\nЧтобы бот сам публиковал рекламу:\n"
             "1. Откройте канал → Администраторы → Добавить администратора.\n"
@@ -2594,9 +2719,16 @@ _TIMER_ACTIONS = {
 # Сообщения вам
 # ──────────────────────────────────────────────────────────────────────────────
 
-async def _notify_admin(text: str, kb) -> None:
-    from modules.notifications import _send_to_all
-    await _send_to_all(text, kb)
+async def _notify_admin(text: str, kb, *, case: Optional[str] = None, key: str = "", force: bool = False,
+                        kind: str = "ad", order_id: Optional[str] = None) -> None:
+    """Сообщение владельцу. case — один из шести случаев раздела 6 (вызов с кнопкой, не чаще раза в 6 ч);
+    иначе при включённой автономии — в ежедневную сводку (force — всё равно прислать: например,
+    карточка проверки, которую владелец сам включил)."""
+    from core import alerts
+    if case:
+        await alerts.call_owner(case, text, kb, key=key, order_id=order_id)
+    else:
+        await alerts.inform(text, kb, kind=kind, order_id=order_id, force=force)
 
 
 def _btn(t, cb):

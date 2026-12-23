@@ -42,6 +42,7 @@ class Unknown(Exception):
 
 Executor = Callable[[dict], Awaitable[Any]]
 Verifier = Callable[[dict], Awaitable[Optional[bool]]]
+BLOCKED_RETRY_SEC = 600         # необратимое действие запрещено самопроверкой — повтор через 10 минут
 _executors: Dict[str, Executor] = {}
 _verifiers: Dict[str, Verifier] = {}
 _chat_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -121,6 +122,19 @@ async def _execute(row: dict) -> bool:
     if fn is None:
         logger.warning(f"actions: нет исполнителя для «{kind}» ({key})")
         return False
+    from core import breaker
+    if kind == "fp_refund" or key.endswith(":deliver"):
+        from core import selfcheck
+        why = selfcheck.irreversible_blocked()
+        if why:
+            # Раздел 4.8: FunPay изменил страницу — необратимое (возврат, выдача ключей) ждёт
+            _set(key, next_at=now() + BLOCKED_RETRY_SEC, error=why[:200])
+            return False
+    dom = breaker.domain_of(kind)
+    if dom and not breaker.allow(dom):
+        # Предохранитель: сервис сейчас отвечает ошибками подряд — не долбим, повторим после паузы
+        _set(key, next_at=max(row["next_at"], now() + breaker.get(dom).remaining()))
+        return False
     _inflight.add(key)
     try:
         if row["status"] == UNKNOWN and kind in _verifiers:
@@ -143,6 +157,8 @@ async def _execute(row: dict) -> bool:
         except Exception as e:
             status = UNKNOWN if isinstance(e, Unknown) else PENDING
             err = f"{type(e).__name__}: {str(e)[:200]}"
+            if dom:
+                breaker.fail(dom, err)
             if now() - row["created"] > GIVE_UP_SEC:
                 _set(key, status=FAILED, error=err)
                 logger.error(f"actions: {key} — не выполнено за {GIVE_UP_SEC // 3600} ч, сдаюсь: {err}")
@@ -151,6 +167,8 @@ async def _execute(row: dict) -> bool:
                 _set(key, status=status, error=err, next_at=now() + pause_for(attempts))
                 logger.warning(f"actions: {key} не выполнено (попытка {attempts}): {err} — повторю")
             return False
+        if dom:
+            breaker.ok(dom)
         _set(key, status=SENT, result=res if isinstance(res, (dict, list, str, int, float, bool)) else None,
              error=None)
         return True

@@ -20,7 +20,9 @@ async def on_refund_button(c: types.CallbackQuery) -> None:
         await c.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    from core import decisions, refunds
+    from core import alerts, decisions, refunds
+    alerts.touch(oid, f"возврат: {what}")
+    await alerts.resolve(alerts.REFUND_LIMIT, oid, "владелец ответил")
     if what == "no":
         decisions.log(oid, "refund:owner_declined", "владелец решил не возвращать")
         await c.answer("Хорошо, без возврата")

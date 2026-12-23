@@ -85,14 +85,18 @@ def _bot():
     return notifications._bot_ref
 
 
-async def _tell_once(key: str, text: str) -> None:
-    """Сообщение владельцу один раз за жизнь процесса (и одно на ключ в базе)."""
+async def _tell_once(key: str, text: str, case: Optional[str] = None) -> None:
+    """Сообщение владельцу один раз за жизнь процесса. В автономии — строка в ежедневной сводке,
+    кроме случая раздела 6 («данные не восстановились» — вызов с кнопкой)."""
     if key in _warned:
         return
     _warned.add(key)
     try:
-        from modules.notifications import _send_to_all
-        await _send_to_all(text)
+        from core import alerts
+        if case:
+            await alerts.call_owner(case, text, key="backup")
+        else:
+            await alerts.inform(text, kind="backup")
     except Exception as e:
         logger.debug(f"tg_backup: уведомление: {e}")
 
@@ -294,9 +298,12 @@ async def _read_backup(bot, admin) -> Optional[dict]:
         return decode_backup(raw)
     except BackupKeyError as e:
         logger.error(f"tg_backup: {e}")
+        from core import alerts
         await _tell_once("restore-key", f"⚠️ Не могу восстановить данные из резервной копии: {e}.\n"
                                         "Задайте в панели хостинга переменную BACKUP_KEY — ту же, что была, "
-                                        "когда копия создавалась, — и перезапустите бота.")
+                                        "когда копия создавалась, — и перезапустите бота. Пока бот работает "
+                                        "с чистого листа: новые заказы ведёт, старые (до сбоя) не видит.",
+                         case=alerts.RESOURCES)
     except Exception as e:
         logger.warning(f"tg_backup: не удалось прочитать копию: {e}")
     return None
@@ -381,6 +388,10 @@ async def upload() -> bool:
             logger.warning(f"tg_backup: не удалось сохранить копию в Telegram: {e}")
             return False
     _msg_name = name
+    try:
+        _state_db().kv_set("backup_uploaded", {"ts": time.time(), "encrypted": bool(key)})
+    except Exception:
+        pass
     if was_legacy:
         await _tell_once("legacy", "🔐 Старая резервная копия в этом чате хранила golden_key, ключ ИИ и реквизиты "
                                    "открытым текстом. Я заменил её новой"

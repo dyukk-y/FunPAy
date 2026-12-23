@@ -289,6 +289,25 @@ class AIAssistant:
             return None
 
 
+def _ai_guard(fn):
+    """Предохранитель ИИ (раздел 4.8): ошибки подряд — пауза, вызовы в паузе сразу «недоступен»."""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapper(api_key: str, model: str, system: str, user: str) -> Optional[str]:
+        from core import breaker
+        if not breaker.allow(breaker.AI):
+            return None
+        res = await fn(api_key, model, system, user)
+        if res is None:
+            breaker.fail(breaker.AI, f"{fn.__name__}: нет ответа")
+        else:
+            breaker.ok(breaker.AI)
+        return res
+    return wrapper
+
+
+@_ai_guard
 async def _call_deepseek(api_key: str, model: str, system: str, user: str) -> Optional[str]:
     """DeepSeek API — OpenAI-совместимый формат, но другой base URL.
 
@@ -318,6 +337,7 @@ async def _call_deepseek(api_key: str, model: str, system: str, user: str) -> Op
     return None
 
 
+@_ai_guard
 async def _call_anthropic(api_key: str, model: str, system: str, user: str) -> Optional[str]:
     url = "https://api.anthropic.com/v1/messages"
     headers = {
@@ -347,6 +367,7 @@ async def _call_anthropic(api_key: str, model: str, system: str, user: str) -> O
     return None
 
 
+@_ai_guard
 async def _call_openai(api_key: str, model: str, system: str, user: str) -> Optional[str]:
     url = "https://api.openai.com/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "content-type": "application/json"}

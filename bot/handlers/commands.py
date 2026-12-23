@@ -385,6 +385,36 @@ def _fmt_update_state() -> str:
     return "\n".join(lines)
 
 
+@router.message(Command("digest"))
+async def cmd_digest(msg: types.Message) -> None:
+    """Сводка за последние сутки прямо сейчас (обычно приходит сама в DIGEST_AT)."""
+    if not _ensure(msg):
+        return
+    from core import digest
+    import time as _t
+    now = _t.time()
+    await msg.answer(digest.render(digest.collect(now - 86400, now)), parse_mode="HTML",
+                     disable_web_page_preview=True)
+
+
+@router.message(Command("health"))
+async def cmd_health(msg: types.Message) -> None:
+    """Самопроверка сейчас: FunPay (заказы, чат, лоты), место и память, права в канале, предохранители."""
+    if not _ensure(msg):
+        return
+    from core import breaker, selfcheck
+    wait = await msg.answer("🩺 Проверяю…")
+    res = await selfcheck.run_once()
+    names = {"resources": "Место и память", "funpay": "FunPay", "channel": "Канал"}
+    lines = ["🩺 <b>Самопроверка</b>", ""]
+    for k, (ok, text) in res.items():
+        lines.append(f"{'✅' if ok else '⚠️'} {names.get(k, k)}: {html.escape(text)}")
+    opened = {n: s for n, s in breaker.states().items() if s["open"]}
+    for n, s in opened.items():
+        lines.append(f"⛑ {n}: пауза ещё {s['remaining']} с ({html.escape(s['last_error'][:80])})")
+    await wait.edit_text("\n".join(lines), parse_mode="HTML")
+
+
 @router.message(Command("check_updates"))
 async def cmd_check_updates(msg: types.Message) -> None:
     if not _ensure(msg):

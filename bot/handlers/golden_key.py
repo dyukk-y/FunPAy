@@ -224,7 +224,6 @@ def is_auth_problem(reason: str) -> bool:
 async def notify_funpay_down(reason: str = "") -> None:
     """Сообщение админам с кнопкой смены ключа (если FunPay не принимает golden_key)."""
     global _down_notified
-    from modules.notifications import _send_to_all
     if not is_auth_problem(reason):
         from utils.logger import logger
         logger.warning(f"FunPay недоступен ({reason[:150]}) — переподключаюсь сам, владельца не беспокою")
@@ -233,5 +232,7 @@ async def notify_funpay_down(reason: str = "") -> None:
     text = "⚠️ <b>FunPay не подключён.</b>"
     if reason:
         text += f"\n\n{html.escape(reason[:500])}"
-    text += "\n\nСкорее всего, нужен новый golden_key — нажмите кнопку и пришлите его."
-    await _send_to_all(text, _kb(("🔑 Обновить golden_key", "gk:ask")))
+    text += ("\n\nСкорее всего, нужен новый golden_key — нажмите кнопку и пришлите его. Пока ключа нет, "
+             "FunPay-часть стоит; бот сам переподключится, как только ключ заработает.")
+    from core import alerts
+    await alerts.call_owner(alerts.GOLDEN_KEY, text, _kb(("🔑 Обновить golden_key", "gk:ask")))

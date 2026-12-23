@@ -83,6 +83,24 @@ def _log_dispatch_error(fut) -> None:
     if exc is not None:
         logger.error(f"Обработка события FunPay упала: {type(exc).__name__}: {exc}")
 
+# Когда в чат последний раз писали мы (бот или вы с сайта) — для «вопросов без ответа» в сводке
+_last_reply: Dict[str, float] = {}
+
+
+def note_reply(chat_id, ts: Optional[float] = None) -> None:
+    import time as _t
+    if chat_id is None:
+        return
+    _last_reply[str(chat_id)] = ts or _t.time()
+    if len(_last_reply) > 2000:
+        for k in sorted(_last_reply, key=_last_reply.get)[:500]:
+            _last_reply.pop(k, None)
+
+
+def last_reply(chat_id) -> float:
+    return _last_reply.get(str(chat_id), 0.0)
+
+
 class FunPayClient:
     """
     Высокоуровневая обёртка над FunPayAPI — один клиент на один FunPay-аккаунт.
@@ -764,6 +782,7 @@ class FunPayClient:
             return
         bucket = self._recent_outgoing.setdefault(chat_id, [])
         bucket.append((text_norm, _t.time()))
+        note_reply(chat_id)
         # Чистим хвост старше 60 сек
         cutoff = _t.time() - 60
         self._recent_outgoing[chat_id] = [(t, ts) for t, ts in bucket if ts > cutoff]

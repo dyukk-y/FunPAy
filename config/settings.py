@@ -482,6 +482,7 @@ class AutonomySettings(BaseModel):
     ai_provider: str = ""                 # AI_PROVIDER — пусто: из settings.ai
     shadow_days: int = 3                  # SHADOW_DAYS — сколько дней решения только записываются
     digest_at: str = "10:00"              # DIGEST_AT — ежедневная сводка (МСК)
+    quiet_owner: bool = True              # при включённой автономии писать владельцу только в 6 случаях (раздел 6)
     shadow_started: str = ""              # когда начался теневой режим (ISO-дата)
 
 

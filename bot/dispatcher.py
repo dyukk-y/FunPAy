@@ -15,6 +15,7 @@ def setup_dispatcher(dp: Dispatcher) -> Dispatcher:
     from bot.handlers.plugins import router as plugins_router
     from bot.handlers.quick_reply import router as qr_router
     from bot.handlers.refunds import router as refunds_router
+    from bot.handlers.alerts import router as alerts_router
     from bot.handlers.sales_brain import router as sales_brain_router
     from bot.handlers.setup import router as setup_router
     from bot.handlers.twofa import router as twofa_router
@@ -37,6 +38,7 @@ def setup_dispatcher(dp: Dispatcher) -> Dispatcher:
     dp.include_router(ad_autopost_router)  # 📣 кнопки автопубликации
     dp.include_router(ad_orders_router)    # 📢 заказы рекламы (ссылка на пост)
     dp.include_router(refunds_router)      # ↩️ возврат выше лимита — решение владельца
+    dp.include_router(alerts_router)       # 🔔 вызов владельца (раздел 6): «понятно», «проверить снова»
     dp.include_router(lot_texts_router)    # 📝 тексты и цены лотов
     dp.include_router(sales_brain_router)  # 🧠 анализ переписки и автопродажи
     dp.include_router(commands_router)
