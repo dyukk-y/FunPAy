@@ -249,7 +249,11 @@ async def _note_if_unanswered(chat_id, chat_name: str, body: str, label: Optiona
     key = str(chat_id)
     if _t.time() - _unanswered_noted.get(key, 0) < 3 * 3600:
         return False
-    _unanswered_noted[key] = _t.time()
+    now = _t.time()
+    if len(_unanswered_noted) > 500:                 # старше 3 ч отметки уже не нужны — не копим
+        for k in [k for k, v in _unanswered_noted.items() if now - v >= 3 * 3600]:
+            _unanswered_noted.pop(k, None)
+    _unanswered_noted[key] = now
     from core import decisions
     decisions.log(None, "digest_question", (f"{label}: " if label else "") + f"«{chat_name}»: {body[:150]}")
     return True

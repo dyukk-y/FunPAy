@@ -20,10 +20,10 @@ import asyncio
 import json
 import time
 import uuid
-from collections import defaultdict
 from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
 
 from utils.logger import logger
+from utils.keyed_locks import KeyedLocks
 
 PENDING, UNKNOWN, SENT, FAILED = "pending", "unknown", "sent", "failed"
 GIVE_UP_SEC = 72 * 3600          # столько пробуем, потом сдаёмся (и пишем в журнал)
@@ -45,7 +45,7 @@ Verifier = Callable[[dict], Awaitable[Optional[bool]]]
 BLOCKED_RETRY_SEC = 600         # необратимое действие запрещено самопроверкой — повтор через 10 минут
 _executors: Dict[str, Executor] = {}
 _verifiers: Dict[str, Verifier] = {}
-_chat_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_chat_locks = KeyedLocks()      # замок на чат; свободные убираются (не копятся вечно)
 _inflight: Set[str] = set()
 _task: Optional[asyncio.Task] = None
 

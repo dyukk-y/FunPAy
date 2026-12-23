@@ -30,15 +30,15 @@ import os
 import random
 import re
 import tempfile
-from collections import defaultdict
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from config.settings import config_manager
 from core.event_bus import Event, event_bus
 from core.funpay_client import accounts_manager, funpay_client
 from utils.audit_log import audit
 from utils.logger import logger
+from utils.keyed_locks import KeyedLocks
 
 DELIVERY_FILES_DIR = Path(__file__).resolve().parent.parent / "data" / "delivery_files"
 DELIVERY_FILES_DIR.mkdir(parents=True, exist_ok=True)
@@ -54,7 +54,7 @@ _DELIVERED_CAP = 5000  # сколько последних id заказов п�
 
 # Блокировки на лот — чтобы два одновременных заказа не вычитали один и тот
 # же ключ из файла и не затёрли файл с ключами.
-_lot_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_lot_locks = KeyedLocks()
 
 
 def _file_path(lot_id: str, ext: str = "txt") -> Path:

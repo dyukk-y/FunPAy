@@ -108,6 +108,9 @@ async def report_error(
     last = _last_sent.get(key, 0)
     if now - last < _RATE_LIMIT_SEC:
         return
+    if len(_last_sent) > 300:                        # в тексте ошибки бывают номера — ключи не копим
+        for k in [k for k, v in _last_sent.items() if now - v >= _RATE_LIMIT_SEC]:
+            _last_sent.pop(k, None)
     _last_sent[key] = now
 
     # 5) Формируем красивое сообщение и шлём
