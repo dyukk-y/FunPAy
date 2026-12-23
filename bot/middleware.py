@@ -61,9 +61,23 @@ class StrangerThrottle(BaseMiddleware):
         data: Dict[str, Any],
     ) -> Any:
         user = getattr(event, "from_user", None)
+        if user is not None and not self._private(event):
+            # Группа или канал (бот — админ в обсуждениях канала и т.п.): посторонним не отвечаем вовсе. Раньше
+            # каждое сообщение участника получало «⛔ Доступ запрещён, введите пароль» прямо в группе.
+            from bot.handlers.auth import is_authorized
+            if not is_authorized(user.id):
+                return None
         if user is not None and not self.allow(user.id, time.time()):
             return None
         return await handler(event, data)
+
+    @staticmethod
+    def _private(event) -> bool:
+        chat = getattr(event, "chat", None)
+        if chat is None:
+            msg = getattr(event, "message", None)          # нажатие кнопки — чат сообщения с кнопкой
+            chat = getattr(msg, "chat", None)
+        return chat is None or getattr(chat, "type", "private") == "private"
 
 
 # ──────────────────────────────────────────────────────────────────────────────

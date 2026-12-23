@@ -257,3 +257,16 @@ def test_stranger_throttle_memory_is_bounded():
         t.allow(uid, 1000.0)
     assert len(t._seen) == mw.STRANGER_TRACK_MAX
     assert t.allow(10_000, 1000.0)                                    # забытый — снова может писать
+
+
+def test_strangers_in_groups_get_no_answer_owner_still_works(tg):
+    group = {"id": -100555, "type": "supergroup", "title": "Обсуждение канала"}
+    for t in ("привет всем", "/start", "пароль123"):
+        assert not tg.text(t, uid=STRANGER, chat=group).calls          # ни «введите пароль», ни ответа
+    assert tg.text("/menu", uid=ADMIN, chat=group).calls                # владелец в группе — как раньше
+
+
+def test_start_escapes_stranger_name(tg):
+    s = tg.text("/start", uid=STRANGER, first_name="<a href='http://x'>Вася</a>")
+    sent = [m.text for m in s.calls if type(m).__name__ == "SendMessage"]
+    assert sent and "&lt;a href=" in sent[0] and "<a href" not in sent[0]
