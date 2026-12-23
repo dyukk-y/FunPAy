@@ -124,4 +124,5 @@ def test_error_rate_limit_keys_are_bounded(monkeypatch):
             clock[0] += er._RATE_LIMIT_SEC                                # каждая ошибка уникальна по тексту
             await er.report_error(RuntimeError(f"заказ #{i} не найден"), context="test")
     asyncio.run(main())
+    assert len(sent) == 2000                                              # каждая действительно ушла
     assert len(er._last_sent) <= 301

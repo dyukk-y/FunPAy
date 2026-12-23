@@ -133,7 +133,8 @@ async def report_error(
 
     try:
         from modules.notifications import _send_to_all
-        await _send_to_all("\n".join(text_lines))
+        from utils.logger import redact
+        await _send_to_all(redact("\n".join(text_lines)))      # секреты из текста ошибки — не в Telegram
     except Exception as e:
         logger.warning(f"Не удалось отправить отчёт об ошибке в TG: {e}")
 

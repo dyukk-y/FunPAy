@@ -7,6 +7,8 @@ I = INFO, W = WARNING, E = ERROR, D = DEBUG, C = CRITICAL
 from __future__ import annotations
 
 import logging
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -100,18 +102,73 @@ class _StdlibToLoguru(logging.Handler):
         logger.opt(depth=depth, exception=record.exc_info).log(level, msg)
 
 
-def setup_logger(level: str = "INFO") -> None:
-    """Настраивает loguru: в консоль INFO+ Cardinal-стиль, в файл DEBUG+ с ротацией."""
+HIDDEN = "‹скрыто›"
+_CRED_IN_URL = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")          # http://логин:пароль@хост
+
+
+def _secret_values() -> list:
+    """Точные значения секретов из настроек и окружения — их не должно быть ни в одной строке лога."""
+    vals = [os.environ.get(k, "") for k in ("BOT_TOKEN", "BACKUP_KEY", "GOLDEN_KEY", "ADMIN_PASSWORD", "FUNPAY_PROXY")]
+    try:
+        from config.settings import config_manager
+        st = config_manager.settings
+        fp = st.funpay
+        for acc in [fp] + list(fp.accounts or []):
+            vals += [acc.golden_key, acc.proxy]
+            if "@" in (acc.proxy or ""):
+                vals.append(acc.proxy.split("@", 1)[0])           # логин:пароль отдельно
+        vals += [st.ai.api_key, st.auto_withdraw.payment_details, st.telegram.twofa_secret, st.telegram.token]
+    except Exception:
+        pass
+    return sorted({v.strip() for v in vals if v and len(v.strip()) >= 6}, key=len, reverse=True)
+
+
+_cache = {"t": -1e9, "v": []}
+
+
+def _secrets_cached() -> list:
+    import time
+    now = time.monotonic()
+    if now - _cache["t"] > 5:                               # настройки меняются редко — пересобираем раз в 5 с
+        _cache["v"], _cache["t"] = _secret_values(), now
+    return _cache["v"]
+
+
+def redact(text: str) -> str:
+    out = _CRED_IN_URL.sub(r"\1" + HIDDEN + "@", text)
+    for v in _secrets_cached():
+        if v in out:
+            out = out.replace(v, HIDDEN)
+    return out
+
+
+def _redact_record(record) -> None:
+    try:
+        record["message"] = redact(record["message"])
+    except Exception:
+        pass
+
+
+def setup_logger(level: str = "INFO", log_dir: Path = None) -> None:
+    """Настраивает loguru: в консоль INFO+ Cardinal-стиль, в файл DEBUG+ с ротацией.
+
+    Секреты: diagnose/backtrace выключены (иначе loguru печатает в трейсе значения переменных — golden_key,
+    токены), а точные значения секретов из настроек заменяются на «‹скрыто›» в каждой строке."""
     logger.remove()
+    logger.configure(patcher=_redact_record)
     logger.add(
         sys.stderr,
         level=level,
         format=_cardinal_format,
         colorize=True,
         filter=_filter_console_noise,
+        backtrace=False,
+        diagnose=False,
     )
     logger.add(
-        LOG_DIR / "bot.log",
+        (log_dir or LOG_DIR) / "bot.log",
+        backtrace=False,
+        diagnose=False,
         level="DEBUG",
         rotation="10 MB",
         retention=5,   # форк: не больше 5 старых файлов (было 14 дней — на маленьком диске хостинга это сотни МБ)

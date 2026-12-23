@@ -220,3 +220,4 @@ def test_audit_command_escapes_html(tg, audit_file):
     s = tg.text("/audit")
     out = " ".join(s.texts())
     assert "&lt;b&gt;не тег&lt;/b&gt;" in out and not tg.errors
+
