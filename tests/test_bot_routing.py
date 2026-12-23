@@ -1,112 +1,19 @@
 # -*- coding: utf-8 -*-
 """Telegram-бот целиком: настоящий диспетчер (тот же порядок роутеров, что в main.py),
 команды и кнопки доходят до своих обработчиков и не падают."""
-import asyncio
 import sys
-import time
 from pathlib import Path
-from typing import Any, List
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from aiogram import Bot, Dispatcher  # noqa: E402
-from aiogram.client.session.base import BaseSession  # noqa: E402
-from aiogram.fsm.storage.memory import MemoryStorage  # noqa: E402
-from aiogram.types import Message, Update  # noqa: E402
-
-ADMIN, STRANGER = 111, 222
-
-
-class RecSession(BaseSession):
-    """Вместо Telegram: запоминает вызовы и отвечает правдоподобно."""
-
-    def __init__(self):
-        super().__init__()
-        self.calls: List[Any] = []
-        self._mid = 5000
-
-    async def make_request(self, bot, method, timeout=None):
-        self.calls.append(method)
-        name = type(method).__name__
-        if name in ("SendMessage", "EditMessageText", "SendDocument", "SendPhoto"):
-            self._mid += 1
-            return Message.model_validate({
-                "message_id": self._mid, "date": int(time.time()),
-                "chat": {"id": int(getattr(method, "chat_id", ADMIN) or ADMIN), "type": "private"},
-                "text": getattr(method, "text", None) or "x"}, context={"bot": bot})
-        return True
-
-    async def stream_content(self, *a, **k):  # pragma: no cover
-        yield b""
-
-    async def close(self):
-        pass
-
-    def texts(self) -> List[str]:
-        out = []
-        for m in self.calls:
-            t = getattr(m, "text", None)
-            if t:
-                out.append(t)
-        return out
+from tests.tgkit import ADMIN, STRANGER, tg_env  # noqa: E402  (общий диспетчер — один на процесс)
 
 
 @pytest.fixture(scope="module")
 def tg():
-    from bot.dispatcher import setup_dispatcher
-    from config.settings import config_manager
-
-    s = config_manager.settings.telegram
-    saved = (list(s.admin_ids), config_manager.save)
-    s.admin_ids[:] = [ADMIN]
-    config_manager.save = lambda: None
-
-    errors = []
-    import utils.error_reporter as er
-    orig_report = er.report_error
-
-    async def fake_report(e, context="", show_traceback=True):
-        errors.append(f"{context}: {e!r}")
-    er.report_error = fake_report
-
-    session = RecSession()
-    bot = Bot("123:ABC", session=session)
-    dp = setup_dispatcher(Dispatcher(storage=MemoryStorage()))
-    loop = asyncio.new_event_loop()
-    n = [0]
-
-    def send(update: dict):
-        n[0] += 1
-        session.calls.clear()
-        loop.run_until_complete(dp.feed_update(bot, Update.model_validate({"update_id": n[0], **update},
-                                                                            context={"bot": bot})))
-        return session
-
-    def text(t: str, uid: int = ADMIN):
-        msg = {"message_id": 100 + n[0], "date": int(time.time()), "text": t,
-               "chat": {"id": uid, "type": "private"}, "from": {"id": uid, "is_bot": False, "first_name": "U"}}
-        if t.startswith("/"):
-            msg["entities"] = [{"type": "bot_command", "offset": 0, "length": len(t.split()[0])}]
-        return send({"message": msg})
-
-    def click(data: str, uid: int = ADMIN):
-        return send({"callback_query": {
-            "id": str(n[0]), "chat_instance": "1", "data": data,
-            "from": {"id": uid, "is_bot": False, "first_name": "U"},
-            "message": {"message_id": 1, "date": int(time.time()), "text": "menu",
-                        "chat": {"id": uid, "type": "private"}}}})
-
-    class T:
-        pass
-    t = T()
-    t.text, t.click, t.errors, t.dp, t.bot, t.loop = text, click, errors, dp, bot, loop
-    yield t
-    er.report_error = orig_report
-    s.admin_ids[:] = saved[0]
-    config_manager.save = saved[1]
-    loop.close()
+    yield from tg_env()
 
 
 def test_start_reaches_handler(tg):

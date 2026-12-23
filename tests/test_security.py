@@ -1,0 +1,222 @@
+# -*- coding: utf-8 -*-
+"""Безопасность Telegram-части: кто может нажимать кнопки, перебор пароля и кода 2FA,
+секреты в журнале действий (audit.log)."""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests.tgkit import ADMIN, STRANGER, tg_env  # noqa: E402  (общий диспетчер — один на процесс)
+
+MANAGER = 333
+
+
+@pytest.fixture(scope="module")
+def tg():
+    yield from tg_env()
+
+
+@pytest.fixture
+def audit_file(tmp_path, monkeypatch):
+    from utils import audit_log
+    p = tmp_path / "audit.log"
+    monkeypatch.setattr(audit_log, "AUDIT_PATH", p)
+    return p
+
+
+@pytest.fixture
+def manager(monkeypatch):
+    from config.settings import config_manager
+    s = config_manager.settings.telegram
+    monkeypatch.setattr(s, "manager_ids", [MANAGER])
+    return MANAGER
+
+
+def _answers(session):
+    return [getattr(m, "text", "") for m in session.calls if type(m).__name__ == "AnswerCallbackQuery"]
+
+
+# ─── Кнопки ──────────────────────────────────────────────────────────────────
+
+def test_stranger_cannot_press_any_menu_button(tg, monkeypatch):
+    import modules.auto_withdraw as aw
+    called = []
+
+    async def fake_withdraw():
+        called.append(1)
+        return True, "ok"
+    monkeypatch.setattr(aw, "withdraw_now", fake_withdraw)
+    for data in ("wd:now", "prx:show", "ai:key", "dlv:toggle", "menu:main", "core:t:auto_lift", "rf:ok:1"):
+        s = tg.click(data, uid=STRANGER)
+        assert any("Только для владельца" in a for a in _answers(s)), data
+        assert not any(type(m).__name__ in ("SendMessage", "EditMessageText") for m in s.calls), data
+    assert not called                                             # вывод денег не запрошен
+
+
+def test_stranger_may_open_about(tg):
+    s = tg.click("info:about", uid=STRANGER)
+    assert any(type(m).__name__ == "SendMessage" for m in s.calls)
+
+
+def test_manager_has_menu_but_not_money_or_secrets(tg, manager):
+    s = tg.click("menu:main", uid=MANAGER)
+    assert any(type(m).__name__ in ("EditMessageText", "SendMessage") for m in s.calls)
+    for data in ("wd:now", "prx:show", "ai:key", "gk:ask", "usr:list_adm", "rf:ok:1", "sh:on", "wm:stop"):
+        s = tg.click(data, uid=MANAGER)
+        assert any("Только для владельца" in a for a in _answers(s)), data
+
+
+def test_admin_buttons_still_work(tg):
+    tg.errors.clear()
+    s = tg.click("prx:show")
+    assert any("Полная строка" in (getattr(m, "text", "") or "") for m in s.calls)
+    assert not tg.errors
+
+
+def test_access_rule_table():
+    from bot.middleware import callback_allowed
+    from config.settings import config_manager
+    s = config_manager.settings.telegram
+    saved = (list(s.admin_ids), list(s.manager_ids))
+    try:
+        s.admin_ids[:], s.manager_ids[:] = [1], [2]
+        assert callback_allowed(1, "wd:now") and callback_allowed(1, "anything")
+        assert callback_allowed(2, "qr:reply:5") and callback_allowed(2, "ad:menu")
+        assert not callback_allowed(2, "wd:now") and not callback_allowed(2, "prx:edit")
+        assert not callback_allowed(3, "menu:main") and callback_allowed(3, "info:about")
+    finally:
+        s.admin_ids[:], s.manager_ids[:] = saved
+
+
+# ─── Перебор пароля и кода 2FA ───────────────────────────────────────────────
+
+@pytest.fixture
+def login(monkeypatch):
+    from bot.handlers import auth
+    from config.settings import config_manager
+    monkeypatch.setattr(config_manager.settings.telegram, "admin_password", "right-password-42")
+    monkeypatch.setattr(auth, "_fails", {})
+    monkeypatch.setattr(auth, "_last_warn", [0.0])
+    warned = []
+
+    async def fake_inform(text, markup=None, **kw):
+        warned.append(text)
+        return True
+    import core.alerts as alerts
+    monkeypatch.setattr(alerts, "inform", fake_inform)
+    return warned
+
+
+def test_password_brute_force_is_locked_and_owner_warned(tg, login, audit_file):
+    from config.settings import config_manager
+    uid = 4444
+    tg.text("/start", uid=uid)
+    for i in range(5):
+        out = tg.text(f"guess-{i}", uid=uid).texts()
+    assert any("Вход закрыт" in t for t in out)
+    out = tg.text("right-password-42", uid=uid).texts()             # даже верный — пока закрыт
+    assert any("Слишком много" in t for t in out)
+    assert uid not in config_manager.settings.telegram.admin_ids
+    assert len(login) == 1 and "подбирает пароль" in login[0]
+    log = audit_file.read_text(encoding="utf-8")
+    assert "guess-" not in log and "right-password" not in log        # попытки в журнал не попали
+
+
+def test_lock_expires_and_success_resets(login):
+    from bot.handlers import auth
+    for _ in range(5):
+        auth.register_fail(7, now=1000.0)
+    assert auth.locked_for(7, now=1001.0) > 0
+    assert auth.locked_for(7, now=1000.0 + auth.LOCK_SEC + 1) == 0
+    auth.register_fail(8, now=1000.0)
+    assert auth.locked_for(8, now=1001.0) == 0                       # одна ошибка — не блокирует
+
+
+def test_fails_memory_is_bounded(login):
+    from bot.handlers import auth
+    for uid in range(1500):
+        auth.register_fail(uid, now=1000.0)
+    assert len(auth._fails) <= 1001
+
+
+def test_twofa_code_brute_force_is_locked(tg, login, monkeypatch):
+    from aiogram.fsm.storage.base import StorageKey
+    from config.settings import config_manager
+    s = config_manager.settings.telegram
+    monkeypatch.setattr(s, "twofa_secret", "JBSWY3DPEHPK3PXP")
+    key = StorageKey(bot_id=tg.bot.id, chat_id=ADMIN, user_id=ADMIN)
+    from bot.handlers.twofa import TwoFAStates
+    tg.loop.run_until_complete(tg.dp.storage.set_state(key, TwoFAStates.waiting_code))
+    for i in range(5):
+        out = tg.text(f"00000{i}", uid=ADMIN).texts()
+    assert any("Вход закрыт" in t for t in out)
+    from utils.totp import now_code
+    out = tg.text(now_code(s.twofa_secret), uid=ADMIN).texts()
+    assert any("Слишком много" in t for t in out)
+    tg.loop.run_until_complete(tg.dp.storage.set_state(key, None))
+
+
+# ─── Журнал действий ─────────────────────────────────────────────────────────
+
+def test_secret_steps_are_not_written_to_audit(tg, audit_file):
+    from aiogram.fsm.storage.base import StorageKey
+    from bot.states import EditStates, GoldenKeyStates
+    key = StorageKey(bot_id=tg.bot.id, chat_id=ADMIN, user_id=ADMIN)
+    st = tg.dp.storage
+    tg.loop.run_until_complete(st.set_state(key, GoldenKeyStates.waiting_key))
+    tg.text("not-a-key-but-secret-anyway")
+    tg.loop.run_until_complete(st.set_state(key, EditStates.editing_text))
+    tg.loop.run_until_complete(st.set_data(key, {"target": "auto_withdraw.payment_details", "back_to": "auto:withdraw"}))
+    tg.text("Сбер 8 900 123 45 67 Иван")
+    tg.loop.run_until_complete(st.set_state(key, None))
+    tg.loop.run_until_complete(st.set_data(key, {}))
+    tg.text("обычное сообщение владельца")
+    log = audit_file.read_text(encoding="utf-8")
+    assert "not-a-key" not in log and "8 900 123" not in log
+    assert "‹скрыто›" in log and "обычное сообщение владельца" in log
+
+
+def test_secret_looking_text_is_redacted_everywhere(audit_file):
+    from utils.audit_log import audit
+    audit(1, "TEXT", text="ключ abcdef0123456789abcdef0123456789 и sk-ant-api03-ZZZZZZZZZZZZ, прокси u:p@1.2.3.4:80")
+    log = audit_file.read_text(encoding="utf-8")
+    assert "abcdef0123" not in log and "sk-ant" not in log and "u:p@" not in log
+    audit(1, "TEXT", text="Когда выйдет пост? https://t.me/c/2120185316/100")
+    assert "https://t.me/c/2120185316/100" in audit_file.read_text(encoding="utf-8")
+
+
+def test_old_audit_log_is_scrubbed_once(audit_file):
+    from core import app
+    from core.state_db import default_db
+    audit_file.write_text(
+        '2026-01-01 | user=5 | role=unknown | action=TEXT | text="MySecretPass"\n'
+        '2026-01-01 | user=5 | role=unknown | action=LOGIN_FAIL | data=attempted=MySecret***\n'
+        '2026-01-01 | user=1 | role=admin | action=TEXT | text="abcdef0123456789abcdef0123456789"\n'
+        '2026-01-01 | user=1 | role=admin | action=COMMAND | data=/menu | text="/menu"\n', encoding="utf-8")
+    default_db().kv_set("audit_scrubbed_v1", None)
+    assert app.scrub_audit_once() == 3
+    log = audit_file.read_text(encoding="utf-8")
+    assert "MySecret" not in log and "abcdef0123" not in log and 'text="/menu"' in log
+    assert app.scrub_audit_once() == 0                               # второй раз не трогает
+
+
+def test_audit_log_rotates_and_tail_is_read_cheaply(audit_file, monkeypatch):
+    from utils import audit_log
+    monkeypatch.setattr(audit_log, "MAX_BYTES", 2000)
+    for i in range(100):
+        audit_log.audit(1, "BUTTON_CLICK", data=f"menu:{i}")
+    assert audit_file.stat().st_size <= 2200
+    assert audit_file.with_name("audit.log.1").exists()
+    tail = audit_log.read_recent(3).strip().splitlines()
+    assert len(tail) == 3 and tail[-1].endswith("data=menu:99")
+
+
+def test_audit_command_escapes_html(tg, audit_file):
+    from utils.audit_log import audit
+    audit(ADMIN, "TEXT", text="<b>не тег</b> & <script>")
+    tg.errors.clear()
+    s = tg.text("/audit")
+    out = " ".join(s.texts())
+    assert "&lt;b&gt;не тег&lt;/b&gt;" in out and not tg.errors

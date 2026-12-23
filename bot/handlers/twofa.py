@@ -66,14 +66,24 @@ async def cmd_login_code(msg: types.Message, state: FSMContext) -> None:
         await state.clear()
         return
 
+    from bot.handlers import auth as _auth
+    left = _auth.locked_for(("2fa", user_id))
+    if left:
+        await msg.answer(f"⏳ Слишком много неверных кодов. Попробуйте через {left // 60 + 1} мин.")
+        return
+
     if verify(cfg.twofa_secret, code):
+        _auth._fails.pop(("2fa", user_id), None)
         mark_2fa_passed(user_id)
         audit(user_id, "LOGIN_2FA_SUCCESS")
         await msg.answer("✅ <b>Код принят!</b>\nСессия активна 1 час.\n\n/menu — открыть меню.", parse_mode="HTML")
         logger.info(f"2FA: user {user_id} прошёл")
         await state.clear()
     else:
-        audit(user_id, "LOGIN_2FA_FAIL", data=code[:6])
+        audit(user_id, "LOGIN_2FA_FAIL")
+        if _auth.register_fail(("2fa", user_id)):
+            await msg.answer(f"⏳ Слишком много неверных кодов. Вход закрыт на {_auth.LOCK_SEC // 60} мин.")
+            return
         await msg.answer("❌ Неверный код. Попробуйте ещё раз:")
         # Не сбрасываем state — даём ещё попытку
 
@@ -152,11 +162,12 @@ async def cmd_audit(msg: types.Message) -> None:
         await msg.answer("⛔ Только для админов.")
         return
     from utils.audit_log import read_recent
+    import html as _html
     text = read_recent(50)
-    if len(text) > 4000:
-        text = text[-4000:]
+    if len(text) > 3500:
+        text = text[-3500:]
     await msg.answer(
-        f"📜 <b>Последние действия (50 строк):</b>\n\n<code>{text}</code>",
+        f"📜 <b>Последние действия (50 строк):</b>\n\n<code>{_html.escape(text)}</code>",
         parse_mode="HTML",
     )
 

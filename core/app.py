@@ -252,9 +252,27 @@ async def wait_telegram(bot):
     return await bot.get_me()   # последняя попытка: не вышло — сторож перезапустит бота
 
 
+def scrub_audit_once() -> int:
+    """Старый audit.log мог хранить пароль, golden_key и ключ ИИ открытым текстом — один раз чистим."""
+    from core.state_db import default_db
+    from utils import audit_log
+    db = default_db()
+    if db.kv_get("audit_scrubbed_v1"):
+        return 0
+    n = audit_log.scrub_existing()
+    db.kv_set("audit_scrubbed_v1", {"ts": time.time(), "lines": n})
+    if n:
+        logger.info(f"🧹 Из журнала действий убраны секреты: строк {n}")
+    return n
+
+
 async def start_after_telegram(bot) -> None:
     """Брендинг, проверка канала, резервная копия, очередь действий, наблюдение за обновлением —
     в фоне, не задерживают старт."""
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, scrub_audit_once)
+    except Exception as e:
+        logger.warning(f"audit: очистка: {e}")
     try:
         from core import actions
         from modules import ad_autopost

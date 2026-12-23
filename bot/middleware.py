@@ -16,7 +16,7 @@ from typing import Any, Awaitable, Callable, Dict
 from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
-from utils.audit_log import audit
+from utils.audit_log import HIDDEN, audit
 from utils.logger import logger
 
 
@@ -38,6 +38,9 @@ class AuditMiddleware(BaseMiddleware):
                 user_id = event.from_user.id if event.from_user else 0
                 # Команда?
                 text = event.text or event.caption or ""
+                if text and not text.startswith("/") and await _secret_input(user_id, data):
+                    audit(user_id, "TEXT", text=f"{HIDDEN} ({len(text)} симв.)")
+                    return await handler(event, data)
                 if text.startswith("/"):
                     cmd = text.split()[0]
                     audit(user_id, "COMMAND", data=cmd, text=text)
@@ -51,6 +54,78 @@ class AuditMiddleware(BaseMiddleware):
         except Exception as e:
             logger.debug(f"audit middleware error: {e}")
 
+        return await handler(event, data)
+
+
+# Шаги, где человек вводит секрет: пароль, golden_key, ключ ИИ, код 2FA, прокси, реквизиты.
+# Их текст в журнал не пишется вообще (раньше audit.log хранил его открытым текстом).
+_SECRET_STATES = {"AuthStates:waiting_password", "SetupStates:waiting_golden_key",
+                  "AccountStates:waiting_golden_key", "GoldenKeyStates:waiting_key",
+                  "EditStates:editing_ai_key", "TwoFAStates:waiting_code"}
+_SECRET_TARGETS = {"__golden_key__", "__proxy__", "auto_withdraw.payment_details"}
+
+
+async def _secret_input(user_id: int, data: Dict[str, Any]) -> bool:
+    raw = data.get("raw_state")
+    if not raw:
+        return False
+    if raw in _SECRET_STATES:
+        return True
+    if raw == "EditStates:editing_text":
+        try:
+            st = data.get("state")
+            target = (await st.get_data()).get("target") if st else None
+        except Exception:
+            return True                      # не смогли понять, что за поле, — не пишем
+        return target in _SECRET_TARGETS
+    try:
+        from bot.handlers.auth import is_authorized
+        return not is_authorized(user_id)    # посторонний в любом шаге ввода — не пишем
+    except Exception:
+        return True
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Доступ к кнопкам
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Кнопки, которые может нажать посторонний (приветствие для неавторизованного).
+PUBLIC_CALLBACKS = {"info:about"}
+# Деньги, секреты, возвраты и доступ — только владельцу (админу), не менеджеру с одноразовым ключом.
+ADMIN_ONLY_PREFIXES = ("wd:", "prx:", "gk:", "usr:", "rf:", "acc:", "sys:gk", "sys:ua", "ai:key",
+                       "ai:provider", "sh:", "wm:set:", "wm:stop", "wm:man:", "al:", "plg:")
+
+
+def callback_allowed(user_id: int, data: str) -> bool:
+    from bot.handlers.auth import is_admin, is_authorized
+    if data in PUBLIC_CALLBACKS:
+        return True
+    if is_admin(user_id):
+        return True
+    if not is_authorized(user_id):
+        return False
+    return not data.startswith(ADMIN_ONLY_PREFIXES)
+
+
+class AccessMiddleware(BaseMiddleware):
+    """Каждое нажатие кнопки проверяется здесь, а не только в обработчике: в старом меню около сотни
+    кнопок (вывод денег, прокси, ключ ИИ) проверки не имели вовсе."""
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        if isinstance(event, CallbackQuery):
+            uid = event.from_user.id if event.from_user else 0
+            if not callback_allowed(uid, event.data or ""):
+                audit(uid, "ACCESS_DENIED", data=(event.data or "")[:64])
+                try:
+                    await event.answer("⛔ Только для владельца бота", show_alert=True)
+                except Exception:
+                    pass
+                return None
         return await handler(event, data)
 
 
