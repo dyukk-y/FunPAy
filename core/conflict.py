@@ -145,8 +145,20 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _private(method) -> bool:
+    """Только личные чаты (владелец, менеджеры). Пост покупателя в канале урезать или лишать ссылок нельзя —
+    там свой путь обработки ошибок (публикация не удалась → повтор/владелец)."""
+    cid = getattr(method, "chat_id", None)
+    try:
+        return int(cid) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _plain_copy(method):
     from aiogram.methods import EditMessageCaption, EditMessageText, SendDocument, SendMessage, SendPhoto
+    if not _private(method):
+        return None
     if isinstance(method, (SendMessage, EditMessageText)) and method.text:
         return method.model_copy(update={"text": _cut(plain(method.text), TEXT_LIMIT), "parse_mode": None,
                                          "entities": None})

@@ -208,3 +208,15 @@ def test_alert_is_cut_before_sending_and_other_errors_pass_through():
     with pytest.raises(TelegramBadRequest):                 # чужие ошибки не маскируем и не повторяем
         asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=1, text="x")))
     assert len(sent) == 1
+
+
+def test_channel_posts_are_never_cut_or_stripped():
+    """Пост покупателя в канале: при отказе Telegram — ошибка вызывающему, а не урезанный пост без ссылок."""
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendMessage
+    from core.conflict import SafeText
+    make_request, sent = _bad_request(lambda m: "Bad Request: message is too long")
+    for ch in (-1001234567890, "@my_channel"):
+        with pytest.raises(TelegramBadRequest):
+            asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=ch, text="<a href='x'>реклама</a>" * 900)))
+    assert len(sent) == 2                                   # по одной попытке, без «упрощённого» повтора
