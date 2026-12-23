@@ -13,6 +13,7 @@ from pathlib import Path
 from config.settings import config_manager
 from core.event_bus import event_bus
 from core.funpay_client import accounts_manager
+from utils.atomic import write_json
 from utils.logger import logger
 from utils.variables import send_with_vars
 
@@ -30,7 +31,7 @@ def _load_greeted() -> Dict[str, float]:
 
 
 def _save_greeted(data: Dict[str, float]) -> None:
-    GREETED_PATH.write_text(json.dumps(data), encoding="utf-8")
+    write_json(GREETED_PATH, data)
 
 
 @event_bus.on("initial_chat")
@@ -89,6 +90,9 @@ async def handle_new_chat(chat) -> None:
         chat_name=chat_name,
     )
     if ok:
-        greeted[str(chat_id)] = time.time()
+        now = time.time()
+        # Отметки старше паузы ничего не решают — выбрасываем, чтобы файл не рос с каждым новым чатом
+        greeted = {k: v for k, v in greeted.items() if now - float(v or 0) < cooldown_sec}
+        greeted[str(chat_id)] = now
         _save_greeted(greeted)
         logger.info(f"greeting → {chat_name} ({chat_id})")

@@ -212,9 +212,7 @@ def _load_notified() -> set:
 
 
 def _save_notified(notified: set) -> None:
-    LOW_STOCK_NOTIFIED_PATH.write_text(
-        json.dumps(list(notified)), encoding="utf-8"
-    )
+    _atomic_write_text(LOW_STOCK_NOTIFIED_PATH, json.dumps(list(notified)))
 
 
 # ──────────────────────────────────────────────────────────────────────────────

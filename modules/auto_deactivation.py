@@ -17,6 +17,7 @@ from pathlib import Path
 
 from config.settings import config_manager
 from core.funpay_client import accounts_manager
+from utils.atomic import write_json
 from utils.logger import logger
 
 # Сохраняем, какие лоты МЫ деактивировали, чтобы безопасно их восстанавливать
@@ -43,7 +44,7 @@ def _load() -> List[Dict]:
 
 
 def _save(data: List[Dict]) -> None:
-    DEACT_PATH.write_text(json.dumps(data), encoding="utf-8")
+    write_json(DEACT_PATH, data)
 
 
 def _client_or_active(client=None, acc: int = -1):
