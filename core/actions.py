@@ -248,10 +248,17 @@ def stats() -> Dict[str, int]:
     return {st: n for st, n in _db().query("SELECT status, COUNT(*) FROM actions GROUP BY status")}
 
 
-def cleanup(keep_days: int = 30) -> None:
-    """Старые выполненные записи не нужны (ключи живут дольше, чем любой повтор события)."""
-    _db().write([("DELETE FROM actions WHERE status IN (?, ?) AND updated<?",
-                  (SENT, FAILED, now() - keep_days * 86400))])
+JOURNAL_KEEP_DAYS = 90            # журналы событий и решений: сводке нужны сутки, теневому отчёту — дни
+
+
+def cleanup(keep_days: int = 30, journal_days: int = JOURNAL_KEEP_DAYS) -> None:
+    """Старые выполненные записи не нужны (ключи живут дольше, чем любой повтор события).
+    Журналы событий и решений тоже не копятся вечно: база целиком уходит в резервную копию и при этом
+    читается в память — на тарифе 256 МБ она не должна расти с каждым заказом годами."""
+    t = now()
+    _db().write([("DELETE FROM actions WHERE status IN (?, ?) AND updated<?", (SENT, FAILED, t - keep_days * 86400)),
+                 ("DELETE FROM events WHERE ts<?", (t - journal_days * 86400,)),
+                 ("DELETE FROM decisions WHERE ts<?", (t - journal_days * 86400,))])
 
 
 async def _loop() -> None:
@@ -261,8 +268,8 @@ async def _loop() -> None:
         try:
             await process_due()
             n += 1
-            if n % 1000 == 0:
-                cleanup()
+            if n % 1000 == 3:            # через минуту после старта и дальше раз в ~5,5 ч (раньше — только
+                cleanup()                # через 5,5 ч работы без перезапуска, то есть могло не дойти никогда)
         except Exception as e:
             logger.warning(f"actions: фоновые повторы: {e}")
 
