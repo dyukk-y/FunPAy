@@ -268,3 +268,15 @@ def test_frequent_answers_auto_enabled_but_respect_manual_off(sb):
     sb.update_answer(stock.id, auto=False, auto_locked=True)   # вы выключили вручную
     sb.rebuild_answers()
     assert not sb.get_answer(stock.id).auto
+
+
+def test_learning_uses_only_recent_chats(sb, monkeypatch):
+    """Разбор переписки растёт квадратично — учимся на последних LEARN_CHATS чатах (по сквозному номеру
+    сообщения FunPay), а не на всей истории за годы."""
+    monkeypatch.setattr(sb, "LEARN_CHATS", 3)
+    for i in range(6):                                           # номера сообщений растут: чат 105 — свежий
+        chat(sb, 100 + i, f"b{i}", [M(2, f"вопрос номер {i} про рекламу"), M(ME, f"ответ {i}")])
+    recent = [r["chat_id"] for r in sb.recent_buyer_chats()]
+    assert recent == ["103", "104", "105"]                       # самые свежие, от старых к новым
+    assert {p.chat_id for p in sb.all_pairs()} == {"103", "104", "105"}
+    assert len(sb.buyer_chats()) == 6                            # отчёт по-прежнему считает все чаты

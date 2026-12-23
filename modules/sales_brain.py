@@ -361,13 +361,30 @@ def extract_pairs(rows, buyer: str = "", acc: int = 0, chat_id: str = "") -> Lis
     return pairs
 
 
+# Учимся на последних N чатах. Разбор на «похожие вопросы» растёт квадратично: на 12 тыс. разных вопросов —
+# ~17 с процессора каждые 20 минут, через год работы — минуты. Выученные ответы остаются в базе ответов;
+# старая переписка просто не перебирается заново. 1500 чатов — это месяцы работы небольшого магазина.
+LEARN_CHATS = 1500
+
+
 def buyer_chats() -> List[sqlite3.Row]:
     return _query("SELECT * FROM chats WHERE started_by=?", (STARTED_BUYER,))
 
 
+def recent_buyer_chats(limit: Optional[int] = None) -> List[sqlite3.Row]:
+    """Последние чаты, начатые покупателем, от старых к новым. Свежесть — по номеру последнего сообщения:
+    у FunPay номера сквозные и растут, а время есть не у всех (у изученной истории его нет)."""
+    rows = _query("""SELECT c.* FROM chats c
+                     JOIN (SELECT acc, chat_id, MAX(msg_id) AS last_id FROM messages GROUP BY acc, chat_id) m
+                       ON m.acc=c.acc AND m.chat_id=c.chat_id
+                     WHERE c.started_by=? ORDER BY m.last_id DESC LIMIT ?""",
+                  (STARTED_BUYER, LEARN_CHATS if limit is None else limit))
+    return list(reversed(rows))
+
+
 def all_pairs() -> List[Pair]:
     out = []
-    for ch in buyer_chats():
+    for ch in recent_buyer_chats():
         out.extend(extract_pairs(_chat_messages(ch["acc"], ch["chat_id"]), ch["buyer"] or "", ch["acc"], ch["chat_id"]))
     return out
 
