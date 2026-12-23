@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import List, Optional
 
 from core import actions, decisions
 from utils.logger import logger
@@ -131,6 +132,54 @@ async def ask_owner(order_id: str, acc: int, rub: float, reason: str, why: str) 
                                 kb, key=order_id, order_id=order_id)
     except Exception as e:
         logger.warning(f"refunds: сообщение владельцу: {e}")
+
+
+HELD_KV = "refunds_held"
+HELD_WHY = ("вы выключили автономию, а без вас возврат не делаю. Покупателю, скорее всего, уже написано, "
+            "что возврат оформлен, — рекомендую вернуть")
+
+
+def hold_pending(why: str = HELD_WHY) -> List[dict]:
+    """
+    Автономия выключена (ручной/автоматический режим): возвраты, которые бот решил сам и которые ещё ждут
+    в очереди (FunPay не ответил), не делаем — их решает владелец кнопками. Возвраты, которые владелец уже
+    одобрил, и те, что выполняются прямо сейчас (или «неизвестно, выполнен ли»), не трогаем.
+    Без await — переключение режима и остановка возвратов происходят сразу, до любого следующего шага очереди.
+    → список остановленных {order_id, acc, amount, reason}.
+    """
+    db = actions._db()
+    rows = db.query("SELECT key, order_id, payload FROM actions WHERE kind='fp_refund' AND status=?", (actions.PENDING,))
+    held = []
+    for key, oid, payload in rows:
+        if key in actions._inflight or db.kv_get(f"refund_ask:{oid}"):
+            continue
+        try:
+            pl = json.loads(payload or "{}")
+        except ValueError:
+            pl = {}
+        db.write([("DELETE FROM actions WHERE key=? AND status=?", (key, actions.PENDING))])
+        held.append({"order_id": str(oid), "acc": pl.get("acc", 0), "amount": pl.get("amount", 0),
+                     "reason": pl.get("reason", ""), "why": why})
+        decisions.log(str(oid), "refund:held_manual", f"автономия выключена — возврат ждёт владельца ({why[:80]})")
+    if held:
+        db.kv_set(HELD_KV, (db.kv_get(HELD_KV) or []) + held)
+        logger.warning(f"↩️ Автономия выключена: остановлено возвратов — {len(held)}, решит владелец")
+    return held
+
+
+async def ask_held() -> int:
+    """Остановленные возвраты → владельцу, по одному сообщению с кнопками «Вернуть» / «Не возвращать»."""
+    db = actions._db()
+    held = list(db.kv_get(HELD_KV) or [])
+    n = 0
+    while held:
+        h = held[0]
+        await ask_owner(h["order_id"], h.get("acc", 0), to_rub(h.get("amount", 0)), h.get("reason", ""),
+                        h.get("why") or HELD_WHY)
+        held = held[1:]
+        db.kv_set(HELD_KV, held)          # по одному: обрыв посередине не теряет оставшиеся
+        n += 1
+    return n
 
 
 async def owner_approved(order_id: str) -> str:

@@ -18,6 +18,7 @@ def setup_dispatcher(dp: Dispatcher) -> Dispatcher:
     from bot.handlers.alerts import router as alerts_router
     from bot.handlers.sales_brain import router as sales_brain_router
     from bot.handlers.setup import router as setup_router
+    from bot.handlers.shadow import router as shadow_router
     from bot.handlers.twofa import router as twofa_router
     from bot.handlers.work_mode import router as work_mode_router
     from bot.middleware import (AuditMiddleware, CommandResetsStateMiddleware, ErrorMiddleware,
@@ -34,7 +35,8 @@ def setup_dispatcher(dp: Dispatcher) -> Dispatcher:
     dp.include_router(setup_router)
     dp.include_router(twofa_router)        # /login, /2fa_setup и т.д. — до auth
     dp.include_router(golden_key_router)   # 🔑 смена golden_key с телефона
-    dp.include_router(work_mode_router)    # 🤖/✋ автоматический / ручной режим
+    dp.include_router(work_mode_router)    # 🤖/✋/🚀 автоматический / ручной / автономный режим
+    dp.include_router(shadow_router)       # 🕶 теневой режим: отчёт и «✅ Включить»
     dp.include_router(ad_autopost_router)  # 📣 кнопки автопубликации
     dp.include_router(ad_orders_router)    # 📢 заказы рекламы (ссылка на пост)
     dp.include_router(refunds_router)      # ↩️ возврат выше лимита — решение владельца

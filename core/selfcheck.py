@@ -384,6 +384,8 @@ async def run_once() -> Dict[str, Tuple[bool, str]]:
     try:
         await alerts.retry_undelivered()
         await alerts.resume_orphan_lots()
+        from core import refunds
+        await refunds.ask_held()          # возвраты, остановленные выключением автономии, — владельцу
     except Exception as e:
         logger.debug(f"selfcheck retry: {e}")
     return out

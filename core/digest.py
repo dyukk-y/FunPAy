@@ -278,6 +278,13 @@ def render(d: Dict) -> str:
     sys_lines = system_state()
     if sys_lines:
         out += ["", "<b>⚙️ Система</b>"] + [f"• {html.escape(x)}" for x in sys_lines]
+    try:
+        from core import shadow
+        sl = shadow.status_line(d["until"])
+        if sl:
+            out += ["", html.escape(sl)]
+    except Exception:
+        pass
     text = "\n".join(out)
     return text if len(text) <= 4000 else text[:3990] + "\n…"
 
@@ -312,7 +319,8 @@ async def send(since: Optional[float] = None, until: Optional[float] = None) -> 
     since = until - 86400 if since is None else since
     text = render(collect(since, until))
     from modules.notifications import _send_to_all
-    return bool(await _send_to_all(text))
+    from core import alerts
+    return bool(await _send_to_all(text, alerts.with_stop_button(None)))
 
 
 async def tick(now: Optional[float] = None) -> bool:

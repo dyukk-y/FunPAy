@@ -20,8 +20,10 @@ def bot_commands():
     from aiogram.types import BotCommand
     return [
         BotCommand(command="menu", description="главное меню"),
+        BotCommand(command="manual", description="✋ ручной режим (мгновенно, автономия выкл.)"),
         BotCommand(command="auto", description="🤖 автоматический режим"),
-        BotCommand(command="manual", description="✋ ручной режим"),
+        BotCommand(command="autonomy", description="🚀 автономный режим"),
+        BotCommand(command="shadow", description="🕶 отчёт теневого режима"),
         BotCommand(command="ads", description="реклама: заказы и канал"),
         BotCommand(command="digest", description="📰 сводка за сутки"),
         BotCommand(command="health", description="🩺 самопроверка"),
@@ -269,9 +271,10 @@ async def start_after_telegram(bot) -> None:
     except Exception as e:
         logger.warning(f"updater: {e}")
     try:
-        from core import digest, selfcheck
+        from core import digest, selfcheck, shadow
         digest.start()     # ежедневная сводка в DIGEST_AT (раздел 6)
         selfcheck.start()  # раз в час: разбор FunPay, место/память, права в канале (раздел 4.8)
+        shadow.start()     # теневой режим: SHADOW_DAYS дней записи, затем отчёт с «✅ Включить» (этап 5)
     except Exception as e:
         logger.warning(f"digest/selfcheck: {e}")
 
@@ -383,6 +386,7 @@ SELFTEST_MODULES = (
     "modules.online_keeper", "modules.auto_deactivation", "modules.auto_withdraw", "modules.anti_dumping",
     "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
     "core.alerts", "core.breaker", "core.digest", "core.selfcheck", "bot.handlers.alerts",
+    "core.shadow", "bot.handlers.shadow",
     "plugins.manager",
 )
 

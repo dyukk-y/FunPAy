@@ -79,7 +79,15 @@ def main_text() -> str:
     from utils.branding import BOT_NAME
     st = s()
     from modules import work_mode
-    lines = [f"🤖 <b>{BOT_NAME}</b>", f"Режим: <b>{work_mode.label()}</b> (/auto · /manual)", ""]
+    lines = [f"🤖 <b>{BOT_NAME}</b>", f"Режим: <b>{work_mode.label()}</b> (/autonomy · /auto · /manual)"]
+    try:
+        from core import shadow
+        sl = shadow.status_line()
+        if sl:
+            lines.append(f"<i>{html.escape(sl)}</i>")
+    except Exception:
+        pass
+    lines.append("")
     try:
         clients = accounts_manager.connected_clients()
         if clients:
@@ -97,7 +105,8 @@ def main_text() -> str:
             ch = ap._channel_cache.get("msg") or "канал проверяется…"
             lines.append(f"📣 Реклама в канал: автопубликация · {html.escape(ch.lstrip('✅⚠️ '))}")
         else:
-            lines.append("📣 Реклама: ручной режим (ссылку на пост присылаете вы)")
+            lines.append("📣 Реклама: канал не задан — пока вручную (/ads → 📡 Канал)" if st.ad_post.enabled
+                         else "📣 Реклама: ручной режим (ссылку на пост присылаете вы)")
         n = sum(1 for e in ad._load().values() if e.get("status") in (ad.WAITING, ad.NEED_DURATION))
         if n:
             lines.append(f"📢 Заказов рекламы в работе: <b>{n}</b>")

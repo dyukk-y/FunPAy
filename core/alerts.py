@@ -152,6 +152,7 @@ async def call_owner(case: str, text: str, markup=None, *, key: str = "", order_
         return False
     if markup is None:
         markup = default_markup(case, key)
+    markup = with_stop_button(markup)
     from modules.notifications import _send_to_all
     head = "🔔 <b>Нужно ваше решение</b>\n\n"
     delivered = await _send_to_all(head + text, markup)
@@ -170,6 +171,24 @@ async def call_owner(case: str, text: str, markup=None, *, key: str = "", order_
     _log(f"alert:{case}", strip_html(text)[:500], order_id)
     logger.warning(f"🔔 Вызов владельца ({CASES[case]}): {strip_html(text)[:200]}")
     return True
+
+
+def with_stop_button(markup):
+    """Пока работает автономия — под сообщением владельцу кнопка «✋ Ручной режим» (мгновенно выключает)."""
+    try:
+        from config.settings import config_manager
+        if not config_manager.settings.autonomy.enabled:
+            return markup
+        from aiogram.types import InlineKeyboardMarkup
+
+        from bot.handlers.work_mode import STOP_CB, stop_button_row
+        rows = [list(r) for r in (markup.inline_keyboard if markup is not None else [])]
+        if any(getattr(b, "callback_data", None) == STOP_CB for r in rows for b in r):
+            return markup
+        return InlineKeyboardMarkup(inline_keyboard=rows + [stop_button_row()])
+    except Exception as e:
+        logger.debug(f"alerts: кнопка ручного режима: {e}")
+        return markup
 
 
 def markup_for(case: str, key: str = ""):

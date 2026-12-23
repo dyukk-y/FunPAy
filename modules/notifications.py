@@ -586,8 +586,18 @@ async def notify_started(account=None) -> None:
     if not config_manager.settings.notifications.bot_started_stopped or _quiet():
         return
 
-    # Сообщение #1 — факт включения
-    await _send_to_all(f"{_e('🚀 ')}<b>Help Funpay by yasha запущен</b>")
+    # Сообщение #1 — факт включения (+ режим и теневой режим, чтобы было видно, что бот делает сам)
+    extra = ""
+    try:
+        from core import shadow
+        from modules import work_mode
+        extra = f"\nРежим: {work_mode.label()} (/manual · /auto · /autonomy)"
+        sl = shadow.status_line()
+        if sl:
+            extra += f"\n{_html.escape(sl)}"
+    except Exception:
+        pass
+    await _send_to_all(f"{_e('🚀 ')}<b>Help Funpay by yasha запущен</b>{extra}")
 
     # Сообщение #2 — перечисляем подключённые аккаунты FunPay
     names = []

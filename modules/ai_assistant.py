@@ -55,16 +55,28 @@ def _save_pending(data: dict) -> None:
 # Слежение за входящими и нашими ответами
 # ──────────────────────────────────────────────────────────────────────────────
 
-@event_bus.on(Event.NEW_MESSAGE)
 def _autonomy() -> bool:
     s = config_manager.settings
     return bool(s.autonomy.enabled and s.ai.api_key)
 
 
+def _shadow() -> bool:
+    """Теневой режим (этап 5): ИИ-ответы по данным лота только записываются — «что бот ответил бы», без отправки."""
+    s = config_manager.settings
+    if s.autonomy.enabled or s.ai.enabled or not s.ai.api_key:
+        return False
+    try:
+        from core import shadow
+        return shadow.recording()
+    except Exception:
+        return False
+
+
 def _active() -> bool:
-    return bool(config_manager.settings.ai.enabled or _autonomy())
+    return bool(config_manager.settings.ai.enabled or _autonomy() or _shadow())
 
 
+@event_bus.on(Event.NEW_MESSAGE)
 async def track_message(message) -> None:
     if not _active():
         return
@@ -191,6 +203,22 @@ async def answer_from_data(chat_id, username: str, question: str) -> str:
     return PASSED_TEXT
 
 
+async def shadow_answer(chat_id, username: str, question: str) -> None:
+    """Теневой режим: что ответил бы ИИ — только в журнал решений (в отчёт перед «Включить»)."""
+    from core import decisions
+    facts = chat_facts(chat_id)
+    ans = None
+    if facts:
+        from core import moderation
+        q = (question or "")[:1500].replace("</q>", "")
+        user = "<data>\n" + "\n".join(facts) + f"\n</data>\n<q>{q}</q>"
+        v = parse_answer(await moderation._ask_ai(DATA_SYSTEM, user))
+        if v and v["intent"] == "answer" and v["text"] and not _FORBIDDEN_REPLY.search(v["text"]):
+            ans = v["text"]
+    decisions.log(None, "ai_answer", f"чат {chat_id} ({username}): «{question[:150]}» → "
+                  + (f"«{ans[:200]}»" if ans else "передал бы вам"), decisions.SHADOW)
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Фоновый цикл: проверяем висящие чаты
 # ──────────────────────────────────────────────────────────────────────────────
@@ -225,7 +253,8 @@ class AIAssistant:
         if not _active() or not cfg.api_key:
             return
         threshold = cfg.auto_reply_after_hours * 3600
-        if _autonomy():
+        shadow = _shadow()
+        if _autonomy() or shadow:
             threshold = min(threshold, AUTONOMY_REPLY_SEC)   # бот ведёт продажи сам — не заставляем ждать часами
 
         # Шаг 1: читаем под блокировкой, собираем список кандидатов
@@ -244,6 +273,15 @@ class AIAssistant:
 
         # Шаг 2: LLM-запросы ВНЕ блокировки — не держим lock пока ждём сеть
         for chat_id_str, data in candidates:
+            if shadow:
+                # Теневой режим: записываем, что ответил бы, и больше по этому сообщению ИИ не спрашиваем
+                await shadow_answer(chat_id_str, data.get("username", ""), data.get("text", ""))
+                async with _pending_lock:
+                    pending = _load_pending()
+                    if chat_id_str in pending:
+                        pending[chat_id_str]["ai_replied"] = True
+                        _save_pending(pending)
+                continue
             if _autonomy():
                 answer = await answer_from_data(chat_id_str, data.get("username", ""), data.get("text", ""))
             else:
