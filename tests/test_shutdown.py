@@ -64,7 +64,8 @@ def test_no_new_publication_while_stopping(sd, monkeypatch):
 
     async def fake_do_publish(oid):
         started.append(oid)
-    monkeypatch.setattr(ap, "_do_publish", fake_do_publish)
+    from modules import ad_publish                    # публикация — отдельный модуль (раздел 4.9)
+    monkeypatch.setattr(ad_publish, "_do_publish", fake_do_publish)
     ad._save({"Q1": {"order_id": "Q1", "ts": 9e9, "chat_id": 777, "post": {"stage": "ready", "texts": ["t"],
                                                                         "images": []}}})
     shutdown._stopping = True

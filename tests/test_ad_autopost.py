@@ -201,7 +201,8 @@ def env(tmp_path, monkeypatch):
     bot = FakeBot()
     bot.fail_ops = {}
     monkeypatch.setattr(notif, "_bot_ref", bot)
-    monkeypatch.setattr(ap, "_retry_pause", lambda attempt: 0, raising=False)
+    from modules import ad_publish
+    monkeypatch.setattr(ad_publish, "_retry_pause", lambda attempt: 0)
     admin = []
 
     async def fake_all(text, markup=None, photo_url=None):
@@ -879,14 +880,15 @@ def test_buyer_text_is_not_executed_as_variables(env):
 
 def _crash_during(env, monkeypatch, fn_name):
     """Имитация kill -9: функция обрывает работу (процесс «умер»), запись заказа остаётся как была."""
-    real = getattr(env.ap, fn_name)
+    from modules import ad_publish                    # публикация — отдельный модуль (раздел 4.9)
+    real = getattr(ad_publish, fn_name)
 
     async def die(*a, **kw):
         if fn_name == "_after_published":
             raise asyncio.CancelledError()            # пост уже в канале, а записать не успели
         raise asyncio.CancelledError()
-    monkeypatch.setattr(env.ap, fn_name, die)
-    return lambda: monkeypatch.setattr(env.ap, fn_name, real)
+    monkeypatch.setattr(ad_publish, fn_name, die)
+    return lambda: monkeypatch.setattr(ad_publish, fn_name, real)
 
 
 def _publish_one(env, oid, text):

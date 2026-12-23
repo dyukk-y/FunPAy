@@ -378,6 +378,7 @@ async def run() -> None:
 SELFTEST_MODULES = (
     "config.settings", "core.state_db", "core.actions", "core.decisions", "core.moderation", "core.refunds",
     "core.reconcile", "core.funpay_client", "modules.ad_orders", "modules.ad_autopost", "modules.ad_fsm",
+    "modules.ad_parse", "modules.ad_channel", "modules.ad_publish", "modules.ad_scheduler",
     "modules.work_mode", "modules.lot_texts", "modules.ai_assistant", "modules.auto_lift",
     "modules.online_keeper", "modules.auto_deactivation", "modules.auto_withdraw", "modules.anti_dumping",
     "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
