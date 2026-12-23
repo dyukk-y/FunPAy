@@ -236,9 +236,10 @@ def build_bot_and_dispatcher(session=None):
     bot = Bot(token=config_manager.settings.telegram.token,
               default=DefaultBotProperties(parse_mode=ParseMode.HTML), session=session)
     try:
-        from core.conflict import ConflictWatch, RetryAfterWait
+        from core.conflict import ConflictWatch, RetryAfterWait, SafeText
         bot.session.middleware(ConflictWatch())     # две копии бота с одним токеном → вызов владельца
         bot.session.middleware(RetryAfterWait())    # 429 «подождите N с» → подождать и повторить
+        bot.session.middleware(SafeText())          # разметка/длина не приняты → простым текстом
     except Exception as e:
         logger.debug(f"conflict watch: {e}")
     dp = Dispatcher(storage=MemoryStorage())

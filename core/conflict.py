@@ -17,7 +17,7 @@ import time
 from typing import Optional
 
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
-from aiogram.exceptions import TelegramConflictError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramConflictError, TelegramRetryAfter
 from aiogram.methods import GetUpdates
 
 from utils.logger import logger
@@ -121,3 +121,54 @@ class RetryAfterWait(BaseRequestMiddleware):
                     raise
                 logger.info(f"Telegram: лимит частоты на {type(method).__name__}, жду {wait + 1} с и повторяю")
                 await asyncio.sleep(wait + 1)
+
+
+# ─── Сообщение не теряется из-за разметки или длины ─────────────────────────
+# Сообщения бота размечены HTML. Если в текст попал «<» (например, текст ошибки «<urllib3… object at 0x…>»
+# или шаблон владельца), Telegram отвечает «can't parse entities» — и сообщение не доходит вовсе. То же со
+# слишком длинным текстом. Такой отказ значит «не выполнено», поэтому повтор простым текстом безопасен.
+
+import html as _html
+import re as _re
+
+_TG_TAGS = _re.compile(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|tg-spoiler|tg-emoji|span|blockquote)"
+                       r"(?:\s[^<>]*)?>", _re.I)
+TEXT_LIMIT, CAPTION_LIMIT, ALERT_LIMIT = 4096, 1024, 200
+
+
+def plain(text: str) -> str:
+    """HTML-разметку Telegram — в простой текст; прочие «<…>» остаются как есть."""
+    return _html.unescape(_TG_TAGS.sub("", text or ""))
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _plain_copy(method):
+    from aiogram.methods import EditMessageCaption, EditMessageText, SendDocument, SendMessage, SendPhoto
+    if isinstance(method, (SendMessage, EditMessageText)) and method.text:
+        return method.model_copy(update={"text": _cut(plain(method.text), TEXT_LIMIT), "parse_mode": None,
+                                         "entities": None})
+    if isinstance(method, (SendPhoto, SendDocument, EditMessageCaption)) and method.caption:
+        return method.model_copy(update={"caption": _cut(plain(method.caption), CAPTION_LIMIT), "parse_mode": None,
+                                         "caption_entities": None})
+    return None
+
+
+class SafeText(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot, method):
+        from aiogram.methods import AnswerCallbackQuery
+        if isinstance(method, AnswerCallbackQuery) and method.text and len(method.text) > ALERT_LIMIT:
+            method = method.model_copy(update={"text": _cut(method.text, ALERT_LIMIT)})
+        try:
+            return await make_request(bot, method)
+        except TelegramBadRequest as e:
+            err = str(e).lower()
+            if not ("can't parse entities" in err or "too long" in err or "message_too_long" in err):
+                raise
+            fixed = _plain_copy(method)
+            if fixed is None:
+                raise
+            logger.warning(f"Telegram не принял {type(method).__name__} ({str(e)[:120]}) — отправляю простым текстом")
+            return await make_request(bot, fixed)
