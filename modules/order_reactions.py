@@ -11,7 +11,7 @@ from config.settings import config_manager
 from core.event_bus import Event, event_bus
 from core.funpay_client import accounts_manager
 from utils.logger import logger
-from utils.variables import send_with_vars
+from core import actions
 
 _bg_tasks: set = set()
 
@@ -57,17 +57,15 @@ async def _handle_order_confirmed(order) -> None:
         order_id=order_id,
         order_price=order_price,
         order_desc=order_desc,
-        account=client.account,
     )
+    acc = getattr(client, "index", 0)
 
-    # 1) Сразу отвечаем
+    # 1) Сразу отвечаем (через очередь действий: FunPay не принял — повторит сама, ровно один раз)
     if cfg_confirm.enabled and cfg_confirm.text:
-        ok = await send_with_vars(cfg_confirm.text, client.send_message, chat_id, **sub_kw)
+        st = await actions.send_fp(acc, chat_id, cfg_confirm.text, key=f"{order_id}:thanks", order_id=order_id,
+                                   vars=sub_kw, client=client)
         logger.info(f"order_confirm_reply → заказ {order_id}, покупатель {buyer}: "
-                    f"{'ok' if ok else 'НЕ отправлено'}")
-        if not ok:
-            await _unmark("confirmed", order_id)   # FunPay не принял — второй путь (системное сообщение) повторит
-            return
+                    f"{'ok' if st == 'sent' else 'в очереди — отправлю, когда FunPay примет'}")
 
     # Заказ рекламы закрыт — больше не ждём ссылку на пост
     try:
@@ -76,35 +74,19 @@ async def _handle_order_confirmed(order) -> None:
     except Exception:
         pass
 
-    # 2) Просим отзыв: сразу следующим сообщением (пауза 0) или через N минут
+    # 2) Просим отзыв: сразу следующим сообщением (пауза 0) или через N минут.
+    # Отложенная просьба — запись в очереди действий, а не задача в памяти: переживает перезапуск.
     if cfg_review.enabled and cfg_review.text:
         delay = max(0, cfg_review.delay_minutes) * 60
-        if delay == 0:
-            await asyncio.sleep(2)  # чтобы сообщения пришли по порядку
-            await _ask_review_later(client, chat_id, cfg_review.text, 0, order_id=order_id, sub_kw=sub_kw)
-            return
-        t = asyncio.create_task(_ask_review_later(
-            client, chat_id, cfg_review.text, delay, order_id=order_id, sub_kw=sub_kw
-        ))
-        _bg_tasks.add(t)  # без ссылки Python может удалить задачу до срабатывания
-        t.add_done_callback(_bg_tasks.discard)
-
-
-async def _ask_review_later(client, chat_id: int, text: str, delay: int,
-                            order_id: str, sub_kw: dict) -> None:
-    try:
-        await asyncio.sleep(delay)
-        ok = await send_with_vars(text, client.send_message, chat_id, **sub_kw)
-        logger.info(f"ask_review → заказ {order_id} (delay {delay}s): {'ok' if ok else 'НЕ отправлено'}")
-    except Exception as e:
-        logger.exception(f"ask_review: {e}")
+        st = await actions.send_fp(acc, chat_id, cfg_review.text, key=f"{order_id}:review", order_id=order_id,
+                                   vars=sub_kw, delay=delay, client=client)
+        logger.info(f"ask_review → заказ {order_id} (delay {delay}s): {st}")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Автоответ сразу после оплаты (форк): «Присылайте текст рекламы на …»
 # ──────────────────────────────────────────────────────────────────────────────
 
-import json as _json
 import time as _time
 from pathlib import Path as _Path
 
@@ -112,24 +94,27 @@ _PAID_DONE_PATH = _Path(__file__).resolve().parent.parent / "data" / "paid_repli
 _paid_lock = asyncio.Lock()
 
 
+_PAID_DOC = None
+
+
+def _paid_doc():
+    global _PAID_DOC
+    if _PAID_DOC is None:
+        from core.state_db import JsonDoc
+        _PAID_DOC = JsonDoc(lambda: _PAID_DONE_PATH)   # data/state.db, документ «paid_replied»
+    return _PAID_DOC
+
+
 def _load_paid_done() -> dict:
-    try:
-        return _json.loads(_PAID_DONE_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    """Отметки «уже ответил». База не читается → StorageError: лучше не ответить, чем ответить дважды."""
+    return _paid_doc().load()
 
 
 def _save_paid_done(d: dict) -> None:
-    try:
-        # храним последние 3000 заказов
-        if len(d) > 3000:
-            d = dict(sorted(d.items(), key=lambda kv: kv[1])[-3000:])
-        _PAID_DONE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _PAID_DONE_PATH.with_suffix(".tmp")
-        tmp.write_text(_json.dumps(d), encoding="utf-8")
-        tmp.replace(_PAID_DONE_PATH)
-    except Exception as e:
-        logger.debug(f"paid_reply: не удалось сохранить: {e}")
+    # храним последние 3000 заказов
+    if len(d) > 3000:
+        d = dict(sorted(d.items(), key=lambda kv: kv[1])[-3000:])
+    _paid_doc().save(d)
 
 
 async def _first_time(kind: str, order_id: str) -> bool:
@@ -253,15 +238,11 @@ async def handle_order_paid(order) -> None:
         if not await _first_time("paid", order_id):
             return
         await asyncio.sleep(max(0, cfg.delay_sec))
-        ok = await send_with_vars(
-            cfg.text, client.send_message, chat_id,
-            username=buyer, chat_name=buyer, order_id=order_id,
-            order_price=str(getattr(order, "price", "") or ""),
-            order_desc=str(getattr(order, "description", "") or ""),
-            account=client.account,
-        )
-        logger.info(f"paid_reply → заказ {order_id}, {buyer}: {'ok' if ok else 'НЕ отправлено'}")
-        if not ok:
-            await _unmark("paid", order_id)
+        st = await actions.send_fp(getattr(client, "index", 0), chat_id, cfg.text, key=f"{order_id}:paid",
+                                   order_id=order_id, client=client, vars=dict(
+                                       username=buyer, chat_name=buyer, order_id=order_id,
+                                       order_price=str(getattr(order, "price", "") or ""),
+                                       order_desc=str(getattr(order, "description", "") or "")))
+        logger.info(f"paid_reply → заказ {order_id}, {buyer}: {st}")
     except Exception as e:
         logger.exception(f"paid_reply: {e}")

@@ -186,7 +186,10 @@ def test_schedule_slots():
 
 def test_weekly_run_same_number_everywhere(env):
     lt, cfg, make = env
+    from core import sales_ledger
     acc = make({1: (LOT_TEXT, 100.0), 2: (LOT_TEXT.replace("532", "530"), 50.0), 3: ("Без счётчика", 10.0)})
+    for oid in ("AAA00001", "AAA00002", "AAA00003", "AAA00001"):    # 3 закрытых заказа (один — дубль события)
+        sales_ledger.record(oid)
     rep = run(lt.run_job(lt.weekly_job()))
     assert rep.ok, rep.error
     assert set(acc.saved) == {1, 2}            # лот без шаблона не трогали
@@ -195,8 +198,9 @@ def test_weekly_run_same_number_everywhere(env):
     assert len(vals) == 1                      # одна дата и одно число во всех лотах
     date, count = vals.pop()
     assert date == lt.now_msk().strftime("%d.%m.%Y")
-    assert 535 <= count <= 542                 # от максимума 532 + 3…10
+    assert count == 535                        # максимум 532 + 3 реально закрытых заказа (дефект 14)
     assert cfg.counter.count == count
+    assert sales_ledger.uncounted() == []      # эти продажи учтены — второй раз не прибавятся
 
 
 def test_auto_run_is_idempotent(env):
@@ -228,14 +232,46 @@ def test_catch_up_lot_that_failed_before(env):
 
 def test_manual_count_and_force(env):
     lt, cfg, make = env
+    from core import sales_ledger
     acc = make({1: (LOT_TEXT, 100.0)})
     cfg.counter.count, cfg.counter.count_manual = 100, True
-    cfg.counter.inc_min = cfg.counter.inc_max = 5
+    for i in range(5):
+        sales_ledger.record(f"MAN0000{i}")
     run(lt.run_job(lt.weekly_job(force=True)))
     rx = lt.compile_template(cfg.counter.template)
     assert lt.find_counters(acc.lots[1][0], rx)[0][1] == 105
-    run(lt.run_job(lt.weekly_job(force=True)))  # «Обновить сейчас» ещё раз — прибавляет
-    assert lt.find_counters(acc.lots[1][0], rx)[0][1] == 110
+    run(lt.run_job(lt.weekly_job(force=True)))  # «Обновить сейчас» ещё раз — новых продаж нет: число то же
+    assert lt.find_counters(acc.lots[1][0], rx)[0][1] == 105
+    sales_ledger.record("MAN00009")
+    run(lt.run_job(lt.weekly_job(force=True)))  # одна новая продажа — +1
+    assert lt.find_counters(acc.lots[1][0], rx)[0][1] == 106
+
+
+def test_no_new_sales_only_date_changes(env, monkeypatch):
+    """Дефект 14: продаж не было — число прежнее, меняется только дата."""
+    lt, cfg, make = env
+    acc = make({1: (LOT_TEXT, 100.0)})
+    rep = run(lt.run_job(lt.weekly_job()))
+    rx = lt.compile_template(cfg.counter.template)
+    assert lt.find_counters(acc.lots[1][0], rx) == [(lt.now_msk().strftime("%d.%m.%Y"), 532)]
+    assert "только дата" in rep.counter_info
+
+
+def test_ledger_syncs_closed_sales_from_funpay(env, monkeypatch):
+    """Подтверждения, пришедшие пока бот был выключен, берутся со страницы закрытых продаж FunPay;
+    продажи до начала учёта уже входят в число в лоте — их не прибавляем."""
+    import datetime as dt
+    from types import SimpleNamespace as NS
+    from core import sales_ledger
+    lt, cfg, make = env
+    acc = make({1: (LOT_TEXT, 100.0)})
+    start = sales_ledger.started()
+    old = NS(id="OLD00001", date=dt.datetime.fromtimestamp(start - 86400))
+    new = [NS(id=f"NEW0000{i}", date=dt.datetime.fromtimestamp(start + 60)) for i in range(2)]
+    acc.get_sales = lambda state=None, **kw: (None, [old] + new, "ru", {})
+    run(lt.run_job(lt.weekly_job()))
+    rx = lt.compile_template(cfg.counter.template)
+    assert lt.find_counters(acc.lots[1][0], rx)[0][1] == 534
 
 
 def test_dry_run_changes_nothing(env):
@@ -258,7 +294,7 @@ def test_replace_and_price_filters(env):
 
 def test_errors_do_not_crash(env):
     lt, cfg, make = env
-    acc = make({i: (LOT_TEXT, 100.0) for i in range(1, 9)}, fail_save=range(1, 9))
+    make({i: (LOT_TEXT, 100.0) for i in range(1, 9)}, fail_save=range(1, 9))
     rep = run(lt.run_job(lt.weekly_job()))
     assert rep.ok and rep.aborted                # остановился после 5 ошибок подряд
     assert len(rep.failed) == lt.MAX_CONSECUTIVE_ERRORS

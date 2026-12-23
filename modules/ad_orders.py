@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import html
-import json
-import os
 import re
 import threading
 import time
@@ -48,11 +46,20 @@ def cfg():
 # Хранилище
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _store():
+    from core.state_db import JsonDoc
+    global _DOC
+    if _DOC is None:
+        _DOC = JsonDoc(lambda: STATE_PATH)      # data/state.db, документ «ad_orders» (дефект 4)
+    return _DOC
+
+
+_DOC = None
+
+
 def _load() -> Dict[str, dict]:
-    try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    """Все заказы. База не читается → StorageError (а не {} — иначе сохранение стёрло бы заказы)."""
+    return _store().load()
 
 
 def _keep(v: dict, cutoff: float) -> bool:
@@ -66,15 +73,12 @@ def _keep(v: dict, cutoff: float) -> bool:
 def _save(d: Dict[str, dict]) -> None:
     cutoff = time.time() - KEEP_DAYS * 86400
     d = {k: v for k, v in d.items() if _keep(v, cutoff)}
+    _store().save(d)             # одна транзакция SQLite; не вышло — исключение, а не тихая потеря
     try:
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, STATE_PATH)
         from utils import tg_backup
         tg_backup.mark_dirty()   # копия в Telegram — на случай, если хостинг сотрёт data/
-    except Exception as e:
-        logger.warning(f"ad_orders: не удалось сохранить: {e}")
+    except Exception:
+        pass
 
 
 def get(order_id: str) -> Optional[dict]:
@@ -270,6 +274,13 @@ async def on_paid(order) -> None:
             except Exception as e:
                 logger.debug(f"ad_orders: детали заказа {order_id}: {e}")
         dur = ad_duration.detect(title, desc, params, cfg().default_hours or None)
+        if dur is None:
+            # Раздел 5: срока нет в лоте → DEFAULT_AD_HOURS (покупатель увидит срок в предпросмотре до публикации)
+            from config.settings import config_manager as _cm
+            from core import decisions
+            dflt = int(_cm.settings.autonomy.default_ad_hours or 0)
+            if dflt and await decisions.decide(order_id, "default_ad_hours", f"срок в лоте не найден — беру {dflt} ч"):
+                dur = ad_duration.detect(title, desc, params, dflt)
         e = update(order_id, acc=getattr(client, "index", 0), chat_id=chat_id or getattr(order, "chat_id", None),
                    buyer=buyer, lot=title, price=str(getattr(order, "price", "") or ""),
                    hours=dur.hours if dur else None, unit=dur.unit if dur else "",
@@ -308,8 +319,13 @@ async def attach_link(order_id: str, link: str) -> Tuple[str, str]:
         return "error", "заказ не найден (уже подтверждён или удалён)"
     link = extract_link(link) or link.strip()
     text = compose(e, link)
-    ok = await _send_to_buyer(e, text)
-    if not ok:
+    # Ключ — заказ + ссылка: повторная отправка той же ссылки (сверка, перезапуск, двойное нажатие) не дублирует
+    status = await send_to_buyer_status(e, text, key=f"{order_id}:link:{link}")
+    if status == "pending":
+        update(order_id, link=link, sent_ts=time.time(),
+               status=CONFIRMED if e.get("status") == CONFIRMED else SENT)
+        return "queued", text
+    if status != "sent":
         update(order_id, link=link)
         return "error", "FunPay не принял сообщение — попробуйте ещё раз через минуту"
     update(order_id, link=link, sent_ts=time.time(),
@@ -339,24 +355,28 @@ async def set_duration(order_id: str, hours: int, unit: str = "") -> Tuple[str, 
     return "ok", ""
 
 
-async def _send_to_buyer(e: dict, text: str, raw: bool = False) -> bool:
-    """raw=True — текст как есть, без подстановки переменных: в нём текст покупателя
-    (иначе «$sleep=…» / «$photo=…» из его поста выполнились бы как команды)."""
-    from core.funpay_client import accounts_manager
-    from utils.variables import send_with_vars
-    client = accounts_manager.get(e.get("acc", 0)) or accounts_manager.active()
-    if client.account is None or not e.get("chat_id"):
-        return False
+async def _send_to_buyer(e: dict, text: str, raw: bool = False, key: Optional[str] = None) -> bool:
+    """Сообщение покупателю через очередь действий (core/actions.py): не ушло сейчас — уйдёт позже,
+    в том числе после перезапуска; с ключом (key) — ровно один раз, даже если вызвать повторно.
+    raw=True — текст как есть, без подстановки переменных: в нём текст покупателя
+    (иначе «$sleep=…» / «$photo=…» из его поста выполнились бы как команды).
+    → True, если ушло сейчас; False — ушло раньше по этому ключу не было и сейчас не ушло (в очереди)."""
+    return await send_to_buyer_status(e, text, raw=raw, key=key) == "sent"
+
+
+async def send_to_buyer_status(e: dict, text: str, raw: bool = False, key: Optional[str] = None) -> str:
+    """→ «sent» (ушло), «pending» (в очереди, уйдёт само), «failed» (не отправить: нет чата)."""
+    from core import actions
+    if not e.get("chat_id"):
+        return "failed"
     try:
-        if raw:
-            return bool(await asyncio.get_running_loop().run_in_executor(
-                None, client.send_message, e["chat_id"], text))
-        return bool(await send_with_vars(text, client.send_message, e["chat_id"], account=client.account,
-                                         username=e.get("buyer", ""), chat_name=e.get("buyer", ""),
-                                         order_id=e.get("order_id", ""), order_desc=e.get("lot", "")))
+        buyer = e.get("buyer", "")
+        return await actions.send_fp(e.get("acc", 0), e["chat_id"], text, key=key, order_id=e.get("order_id"),
+                                     raw=raw, vars=dict(username=buyer, chat_name=buyer, order_id=e.get("order_id", ""),
+                                                        order_desc=e.get("lot", "")))
     except Exception as ex:
         logger.warning(f"ad_orders send: {ex}")
-        return False
+        return "failed"
 
 
 def chats_waiting_post() -> set:

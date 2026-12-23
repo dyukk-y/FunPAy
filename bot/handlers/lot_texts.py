@@ -83,7 +83,7 @@ def main_text() -> str:
         lines.append(f"⏭ Следующее: {nxt.strftime('%d.%m.%Y %H:%M')} МСК")
     lines += [
         f"🔢 Счётчик: <b>{rc.count if rc.count is not None else 'возьму из лотов'}</b>, "
-        f"прибавка {rc.inc_min}–{rc.inc_max} в неделю" + ("" if rc.enabled else " (выкл)"),
+        "прибавка — реальные закрытые заказы" + ("" if rc.enabled else " (выкл)"),
         f"🔁 Замены текста: {len(c.replaces)} (еженедельных: {weekly_reps})",
     ]
     if c.extra_lot_ids or c.exclude_lot_ids:
@@ -102,7 +102,7 @@ def main_kb() -> types.InlineKeyboardMarkup:
         [(f"{'🟢' if c.enabled else '🔴'} Автообновление раз в неделю", "lt:toggle")],
         [(f"📅 {lt.WEEKDAYS_SHORT[c.weekday % 7]} {c.hour:02d}:{c.minute:02d} — изменить", "lt:sched")],
         [(f"🔢 Число: {c.counter.count if c.counter.count is not None else 'авто'}", "lt:count"),
-         (f"➕ Прибавка {c.counter.inc_min}–{c.counter.inc_max}", "lt:inc")],
+         ("➕ Прибавка: по продажам", "lt:inc")],
         [("✏️ Шаблон счётчика", "lt:tpl"),
          (f"{'🟢' if c.counter.enabled else '🔴'} Счётчик", "lt:ctoggle")],
         [("👀 Предпросмотр", "lt:preview"), ("🚀 Обновить сейчас", "lt:runask")],
@@ -285,11 +285,9 @@ async def lt_count_in(msg: types.Message, state: FSMContext) -> None:
 async def lt_inc(c: types.CallbackQuery, state: FSMContext) -> None:
     if await _deny(c):
         return
-    await state.set_state(LotTextStates.inc)
-    await c.message.edit_text(
-        "➕ Сколько прибавлять каждую неделю? Пришлите диапазон, например <code>3-10</code>, "
-        "или одно число (<code>5</code>).", reply_markup=_kb([CANCEL]))
-    await c.answer()
+    await c.answer("Счётчик прибавляет столько, сколько заказов реально закрыто с прошлого обновления. "
+                   "Нет новых продаж — меняется только дата. Число можно поправить кнопкой «🔢 Число».",
+                   show_alert=True)
 
 
 @router.message(LotTextStates.inc, F.text)
@@ -392,7 +390,7 @@ async def lt_runask(c: types.CallbackQuery) -> None:
     reps = [r for r in cfg().replaces if r.weekly]
     what = []
     if rc.enabled:
-        what.append(f"• поставит сегодняшнюю дату/время и прибавит {rc.inc_min}–{rc.inc_max} к числу")
+        what.append("• поставит сегодняшнюю дату/время и прибавит к числу реально закрытые заказы")
     if reps:
         what.append(f"• выполнит еженедельные замены текста ({len(reps)})")
     if not what:

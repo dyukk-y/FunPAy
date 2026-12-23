@@ -14,6 +14,9 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "data" / "config.json"
+# Канал рекламы, который раньше был зашит в код (дефект 16). Новым установкам — только AD_CHANNEL_ID
+# или меню; старым миграция «ad_channel_v7» сохраняет этот канал, чтобы ничего не сломалось.
+LEGACY_AD_CHANNEL_ID = -1002120185316
 CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
@@ -145,13 +148,6 @@ class AutoActivationSettings(BaseModel):
     activate_on_restock: bool = True
 
 
-class AutoRefundSettings(BaseModel):
-    """Авто-возврат денег за заказы."""
-    enabled: bool = False
-    refund_on_bad_review: bool = False    # возвращать при оценке ниже X
-    bad_review_threshold: int = 2         # <= этой оценки
-
-
 class AutoWithdrawSettings(BaseModel):
     """Авто-вывод средств с баланса."""
     enabled: bool = False
@@ -170,14 +166,6 @@ class AutoWithdrawSettings(BaseModel):
     payment_method: str = "card"
     # Реквизиты получателя (карта/кошелёк/адрес)
     payment_details: str = ""
-
-
-class CompetitorParserSettings(BaseModel):
-    """Парсер цен конкурентов."""
-    enabled: bool = False
-    interval_minutes: int = 60
-    auto_adjust: bool = False             # автоматически корректировать свои цены
-    margin_percent: float = 1.0           # быть на N% ниже минимальной цены конкурента
 
 
 class AntiDumpingSettings(BaseModel):
@@ -232,7 +220,7 @@ class AntibanSettings(BaseModel):
 class AnalyticsSettings(BaseModel):
     """Аналитика и статистика."""
     enabled: bool = True
-    save_orders_history: bool = True
+    save_orders_history: bool = True      # записывать заказы в analytics.db (выручка в /stats и сводке)
 
 
 class AISettings(BaseModel):
@@ -253,15 +241,16 @@ class AISettings(BaseModel):
     # 29: улучшение черновиков сообщений
     rewrite_drafts: bool = False
 
-    # 30: ИИ-аудит магазина
-    shop_audit_enabled: bool = False
-
 
 class UpdateSettings(BaseModel):
-    """Обновление бота с GitHub (команда /update)."""
+    """Обновление бота с GitHub: /update — вручную (ветка), auto — релизы ночью. Всегда с проверкой
+    и откатом (utils/updater.py, utils/update_guard.py)."""
     enabled: bool = True
     repo: str = "dyukk-y/FunPAy"                 # owner/repo на GitHub (твой форк; оригинал — PaltoProjects/PaltoFunPayBot)
     branch: str = "main"                          # ветка для обновлений
+    auto: bool = True                             # сам ставить новые РЕЛИЗЫ GitHub с зелёным CI (UPDATE_AUTO)
+    auto_from: int = 3                            # окно автоустановки по МСК: с 3:00…
+    auto_to: int = 6                              # …до 6:00
 
 
 class PluginsSettings(BaseModel):
@@ -279,7 +268,7 @@ class AutoDeliverySettings(BaseModel):
     lots: Dict[str, dict] = Field(default_factory=dict)
     out_of_stock_message: str = (
         "К сожалению, товар временно закончился. "
-        "Деньги будут возвращены автоматически. Извините за неудобства!"
+        "Продавец свяжется с вами в ближайшее время. Извините за неудобства!"
     )
 
 
@@ -295,12 +284,13 @@ class AutoRestoreSettings(BaseModel):
 
 
 class LegacyMessageModeSettings(BaseModel):
-    """Устаревший режим сообщений (для совместимости с FunPay)."""
+    """Устаревший режим сообщений: читать сообщения из списка чатов сразу, не дожидаясь,
+    пока бот сам заметит, что события NEW_MESSAGE перестали приходить."""
     enabled: bool = False
 
 
 class ReadReceiptSettings(BaseModel):
-    """Не отмечать прочитанным при отправке."""
+    """Не отмечать чат прочитанным, когда бот отправляет в него сообщение (leave_as_unread FunPayAPI)."""
     enabled: bool = False  # включено = НЕ отмечать
 
 
@@ -339,7 +329,8 @@ class AdPostSettings(BaseModel):
     срока удаляет пост. Бот должен быть админом канала.
     """
     enabled: bool = True
-    channel_id: int = -1002120185316
+    channel_id: int = 0                   # канал (AD_CHANNEL_ID); 0 — не задан. Старым установкам миграция
+                                          # сохраняет прежний канал (LEGACY_AD_CHANNEL_ID ниже)
     channel_username: str = ""            # заполняется сам (для красивых ссылок t.me/<username>/<id>)
     channel_title: str = ""
     require_approval: bool = False        # True — перед публикацией спросить вас «✅ Опубликовать?»
@@ -418,7 +409,8 @@ DEFAULT_COUNTER_TEMPLATE = (
 class LotCounterRule(BaseModel):
     """
     «Живой» счётчик в тексте лотов: раз в неделю ставит свежую дату/время
-    и прибавляет к числу случайное значение от inc_min до inc_max.
+    и прибавляет к числу реальное количество закрытых заказов (core/sales_ledger.py).
+    inc_min / inc_max больше не используются (оставлены для совместимости config.json).
     В шаблоне: {date} — дата ДД.ММ.ГГГГ, {time} — ЧЧ:ММ, {count} — число.
     """
     enabled: bool = True
@@ -474,6 +466,26 @@ class SalesBrainSettings(BaseModel):
     last_import: str = ""
 
 
+class AutonomySettings(BaseModel):
+    """
+    Автономная работа (решения владельца из задания, раздел 2). Значения по умолчанию выбраны владельцем;
+    каждое можно задать переменной окружения с тем же именем (REFUND_AUTO, SILENT_BUYER_REFUND_H …).
+    Пока enabled=False, новые самостоятельные решения (возвраты и т.п.) только записываются в журнал
+    решений, а заказ ведётся прежним путём (теневой режим, этап 5 задания).
+    """
+    enabled: bool = False                 # «Включить» — бот сам исполняет решения (после теневого режима)
+    refund_auto: bool = True              # REFUND_AUTO — бот сам делает возврат в случаях из раздела 5
+    refund_max_order_rub: int = 1000      # REFUND_MAX_ORDER_RUB — выше — спрашивает владельца
+    refund_max_day_rub: int = 3000        # REFUND_MAX_DAY_RUB
+    silent_buyer_refund_h: int = 72       # SILENT_BUYER_REFUND_H — покупатель не прислал пост за N ч → возврат
+    default_ad_hours: int = 24            # DEFAULT_AD_HOURS — срок, если в лоте не указан
+    ai_provider: str = ""                 # AI_PROVIDER — пусто: из settings.ai
+    shadow_days: int = 3                  # SHADOW_DAYS — сколько дней решения только записываются
+    digest_at: str = "10:00"              # DIGEST_AT — ежедневная сводка (МСК)
+    quiet_owner: bool = True              # при включённой автономии писать владельцу только в 6 случаях (раздел 6)
+    shadow_started: str = ""              # когда начался теневой режим (ISO-дата)
+
+
 class Settings(BaseModel):
     """Корневая модель всех настроек бота."""
     version: str = "1.2.1"
@@ -499,9 +511,7 @@ class Settings(BaseModel):
     order_confirm_reply: OrderConfirmReplySettings = Field(default_factory=OrderConfirmReplySettings)
 
     # Прочее
-    auto_refund: AutoRefundSettings = Field(default_factory=AutoRefundSettings)
     auto_withdraw: AutoWithdrawSettings = Field(default_factory=AutoWithdrawSettings)
-    competitor_parser: CompetitorParserSettings = Field(default_factory=CompetitorParserSettings)
     anti_dumping: AntiDumpingSettings = Field(default_factory=AntiDumpingSettings)
     lot_desc_generator: LotDescGeneratorSettings = Field(default_factory=LotDescGeneratorSettings)
     blacklist: BlacklistSettings = Field(default_factory=BlacklistSettings)
@@ -524,6 +534,7 @@ class Settings(BaseModel):
     order_paid_reply: OrderPaidReplySettings = Field(default_factory=OrderPaidReplySettings)
     ad_flow: AdFlowSettings = Field(default_factory=AdFlowSettings)
     ad_post: AdPostSettings = Field(default_factory=AdPostSettings)
+    autonomy: AutonomySettings = Field(default_factory=AutonomySettings)
     env_applied: Dict[str, str] = Field(default_factory=dict)  # отпечатки применённых ENV (см. utils/env_config.py)
 
 
@@ -535,11 +546,17 @@ class ConfigManager:
         self._lock = threading.RLock()
         # Конфиг создан с нуля (первый запуск или хостинг стёр data/) — можно восстановить из копии в Telegram
         self.created_fresh: bool = not path.exists()
+        # Какие одноразовые миграции уже применены. Храним в памяти и пишем при КАЖДОМ сохранении:
+        # раньше save() их терял, и после перезапуска миграции срабатывали снова — сбрасывали
+        # тексты и включали выключенные владельцем модули.
+        self._migrations: dict = {}
         self.settings: Settings = self._load()
 
     def _load(self) -> Settings:
         if not self.path.exists():
             settings = Settings()
+            # Новый файл: миграция канала «для старых установок» не нужна (канал задаётся явно)
+            self._migrations = {"ad_channel_v7": True}
             self._write(settings)
             return settings
         try:
@@ -548,6 +565,9 @@ class ConfigManager:
 
             # ── Миграции для старых конфигов ────────────────────────────────
             migrations = data.get("_migrations_applied", {}) or {}
+            if not isinstance(migrations, dict):
+                migrations = {}
+            self._migrations = migrations
             need_save = False
 
             # На старых конфигах new_messages=False по дефолту → включаем
@@ -604,10 +624,16 @@ class ConfigManager:
                 if settings.sales_brain.mode in ("off", "suggest"):
                     settings.sales_brain.mode = "auto"
                 settings.sales_brain.auto_threshold = max(settings.sales_brain.auto_threshold, 0.7)
-                if not settings.ad_post.channel_id:
-                    settings.ad_post.channel_id = AdPostSettings().channel_id
                 settings.ad_post.enabled = True
                 migrations["fork_auto_v2"] = True
+                need_save = True
+
+            # Дефект 16: ID канала больше не зашит в код. Старая установка (файл создан прежней версией)
+            # с пустым каналом раньше работала на канале по умолчанию — сохраняем его явно.
+            if not migrations.get("ad_channel_v7"):
+                if not settings.ad_post.channel_id:
+                    settings.ad_post.channel_id = LEGACY_AD_CHANNEL_ID
+                migrations["ad_channel_v7"] = True
                 need_save = True
 
             # Форк v6: еженедельное обновление счётчика в лотах включено (первый запуск — в следующий слот)
@@ -661,11 +687,7 @@ class ConfigManager:
                 settings.funpay.sync_legacy_from_active()
 
             if need_save:
-                # Пишем миграции прямо в файл (pydantic-модель их не хранит)
-                self._write(settings)
-                full = json.loads(self.path.read_text(encoding="utf-8"))
-                full["_migrations_applied"] = migrations
-                self._atomic_write(json.dumps(full, ensure_ascii=False, indent=2))
+                self._write(settings)          # вместе с _migrations_applied
             return settings
         except Exception:
             # Файл повреждён — делаем backup и создаём новый.
@@ -678,11 +700,14 @@ class ConfigManager:
             except Exception:
                 pass
             settings = Settings()
+            self._migrations = {}
             self._write(settings)
             return settings
 
     def _write(self, settings: Settings) -> None:
-        self._atomic_write(json.dumps(settings.model_dump(), ensure_ascii=False, indent=2))
+        full = settings.model_dump()
+        full["_migrations_applied"] = dict(self._migrations)   # pydantic-модель их не хранит
+        self._atomic_write(json.dumps(full, ensure_ascii=False, indent=2))
 
     def _atomic_write(self, text: str) -> None:
         """
@@ -730,6 +755,9 @@ class ConfigManager:
         """Подменить настройки целиком (восстановление из резервной копии)."""
         with self._lock:
             self.settings = Settings.model_validate(data)
+            mig = data.get("_migrations_applied") if isinstance(data, dict) else None
+            if isinstance(mig, dict):
+                self._migrations = dict(mig)
             self._write(self.settings)
 
     def update(self, **kwargs: Any) -> None:

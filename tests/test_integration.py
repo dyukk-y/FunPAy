@@ -45,7 +45,7 @@ def test_full_pipeline(tmp_path, monkeypatch):
     s = config_manager.settings
     saved = {k: getattr(s, k) for k in ("ad_flow", "ad_post", "order_confirm_reply", "ask_review",
                                         "order_paid_reply", "sales_brain")}
-    s.ad_flow, s.ad_post = AdFlowSettings(), AdPostSettings()
+    s.ad_flow, s.ad_post = AdFlowSettings(), AdPostSettings(channel_id=-1002120185316)
     s.order_confirm_reply, s.ask_review = OrderConfirmReplySettings(), AskReviewSettings()
     s.order_paid_reply, s.sales_brain = OrderPaidReplySettings(delay_sec=0), SalesBrainSettings(mode="auto")
     s.auto_response.enabled = True

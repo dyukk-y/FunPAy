@@ -152,10 +152,26 @@ def unmute_chat(chat_id: Any) -> None:
 
 # ─── Отправка ────────────────────────────────────────────────────────────────
 
+_NET_ERRORS = ("TelegramNetworkError", "TelegramServerError", "TelegramRetryAfter", "ClientConnectorError",
+               "ClientOSError", "ServerDisconnectedError", "TimeoutError", "ClientError")
+
+
+def _tg_net_fail(e: Exception) -> None:
+    """Сетевая ошибка Telegram — в предохранитель (у «бот заблокирован пользователем» и т.п. — нет)."""
+    if type(e).__name__ in _NET_ERRORS or isinstance(e, (TimeoutError, OSError)):
+        from core import breaker
+        breaker.fail(breaker.TELEGRAM, f"{type(e).__name__}: {str(e)[:120]}")
+
+
 async def _send_with_photo(uid: int, text: str, photo_url: Optional[str],
-                            markup: Optional[InlineKeyboardMarkup] = None) -> None:
+                            markup: Optional[InlineKeyboardMarkup] = None) -> bool:
+    """→ доставлено ли."""
     if not _bot_ref:
-        return
+        return False
+    from core import breaker
+    if not breaker.allow(breaker.TELEGRAM):
+        logger.warning(f"notify: Telegram на паузе (предохранитель) — сообщение {uid} не отправлено")
+        return False
     try:
         if photo_url:
             await _bot_ref.send_photo(uid, photo=photo_url, caption=text,
@@ -163,33 +179,160 @@ async def _send_with_photo(uid: int, text: str, photo_url: Optional[str],
         else:
             await _bot_ref.send_message(uid, text, parse_mode="HTML",
                                          disable_web_page_preview=True, reply_markup=markup)
+        breaker.ok(breaker.TELEGRAM)
+        return True
     except Exception as e:
         logger.debug(f"notify photo {uid}: {e}")
+        _tg_net_fail(e)
         try:
             await _bot_ref.send_message(uid, text, parse_mode="HTML",
                                          disable_web_page_preview=True, reply_markup=markup)
+            breaker.ok(breaker.TELEGRAM)
+            return True
         except Exception as e2:
             logger.debug(f"notify fallback {uid}: {e2}")
+            _tg_net_fail(e2)
             # Последний шанс: без HTML-разметки — уведомление не должно теряться
             try:
                 plain = _html.unescape(_re.sub(r"<[^>]+>", "", text))
                 await _bot_ref.send_message(uid, plain[:4096], disable_web_page_preview=True,
                                              reply_markup=markup)
+                breaker.ok(breaker.TELEGRAM)
+                return True
             except Exception as e3:
+                _tg_net_fail(e3)
                 logger.warning(f"notify: не удалось отправить уведомление {uid}: {e3}")
+    return False
 
 
 async def _send_to_all(text: str, markup: Optional[InlineKeyboardMarkup] = None,
-                        photo_url: Optional[str] = None) -> None:
+                        photo_url: Optional[str] = None) -> int:
+    """→ скольким админам доставлено."""
     if not _bot_ref:
-        return
+        return 0
+    n = 0
     for uid in _all_recipients():
-        await _send_with_photo(uid, text, photo_url, markup)
+        n += bool(await _send_with_photo(uid, text, photo_url, markup))
+    return n
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Подписки на события
 # ──────────────────────────────────────────────────────────────────────────────
+
+UNANSWERED_WAIT_SEC = 180
+_unanswered_tasks: set = set()
+_unanswered_noted: Dict[str, float] = {}
+
+
+def _spawn_unanswered(chat_id, chat_name: str, body: str, label: Optional[str] = None) -> None:
+    import asyncio
+    try:
+        t = asyncio.get_running_loop().create_task(_note_if_unanswered(chat_id, chat_name, body, label))
+        _unanswered_tasks.add(t)
+        t.add_done_callback(_unanswered_tasks.discard)
+    except RuntimeError:
+        pass
+
+
+async def _note_if_unanswered(chat_id, chat_name: str, body: str, label: Optional[str] = None,
+                              wait: Optional[float] = None) -> bool:
+    """Автономия: сообщение покупателя, на которое за 3 мин никто не ответил, — строка в сводке
+    (по чату — не чаще раза в 3 ч). → записано ли."""
+    import asyncio
+    import time as _t
+    from core.funpay_client import last_reply
+    t0 = _t.time()
+    await asyncio.sleep(UNANSWERED_WAIT_SEC if wait is None else wait)
+    if last_reply(chat_id) >= t0 - 1:
+        return False
+    key = str(chat_id)
+    if _t.time() - _unanswered_noted.get(key, 0) < 3 * 3600:
+        return False
+    _unanswered_noted[key] = _t.time()
+    from core import decisions
+    decisions.log(None, "digest_question", (f"{label}: " if label else "") + f"«{chat_name}»: {body[:150]}")
+    return True
+
+
+DISPUTE_SYSTEM_TYPES = ("ORDER_REOPENED", "REFUND_BY_ADMIN", "ORDER_CONFIRMED_BY_ADMIN")
+STAFF_NAMES = ("funpay", "поддержка", "support", "арбитраж", "модератор")
+_RESTRICT_RX = _re.compile(r"(аккаунт|профиль|account)[^.\n]{0,40}(заблокирован|ограничен|blocked|restricted|banned)",
+                           _re.I)
+
+
+def dispute_reason(message) -> Optional[str]:
+    """Раздел 6, случай 2: спор, сообщение модератора/поддержки/арбитража, ограничение аккаунта. → причина."""
+    text = (getattr(message, "text", "") or "")
+    author_id = getattr(message, "author_id", None)
+    try:
+        own = accounts_manager.client_for(message).own_id
+    except Exception:
+        own = None
+    if own and author_id == own:
+        return None
+    if author_id == 0 or not getattr(message, "author", ""):
+        from utils.fp_system import message_type_name
+        t = message_type_name(text)
+        if t in DISPUTE_SYSTEM_TYPES:
+            return {"ORDER_REOPENED": "заказ открыт повторно (обычно после жалобы покупателя)",
+                    "REFUND_BY_ADMIN": "администратор FunPay вернул деньги покупателю",
+                    "ORDER_CONFIRMED_BY_ADMIN": "администратор FunPay закрыл заказ"}[t]
+        if _RESTRICT_RX.search(text):
+            return "FunPay сообщает об ограничении аккаунта"
+        return None
+    # Сотрудник FunPay — по значку у сообщения (FunPayAPI: is_support / is_moderation / is_arbitration),
+    # а не по нику: покупатель с ником «Kadmin» не должен ставить свои заказы на паузу
+    if getattr(message, "is_autoreply", False):
+        return None
+    if getattr(message, "is_arbitration", False):
+        return "в чате пишет арбитраж FunPay"
+    if getattr(message, "is_moderation", False):
+        return "в чате пишет модератор FunPay"
+    if getattr(message, "is_support", False):
+        return "в чате пишет поддержка FunPay"
+    if getattr(message, "is_employee", False):
+        return "в чате пишет сотрудник FunPay"
+    if (getattr(message, "author", "") or "").strip().lower() in STAFF_NAMES:
+        return "в чате пишет поддержка FunPay"
+    return None
+
+
+@event_bus.on(Event.NEW_MESSAGE)
+async def watch_disputes(message) -> None:
+    """Спор/модератор/поддержка — вызов владельца (не чаще раза в 6 ч на чат) при любых настройках уведомлений."""
+    try:
+        why = dispute_reason(message)
+        if not why:
+            return
+        from core import alerts
+        chat_id = getattr(message, "chat_id", None) or getattr(message, "node_id", None)
+        chat_name = getattr(message, "chat_name", None) or getattr(message, "node_name", None) or "чат"
+        body = _html.escape((getattr(message, "text", "") or "")[:600])
+        from aiogram.types import InlineKeyboardButton
+        kb = alerts.default_markup(alerts.DISPUTE, str(chat_id))
+        if chat_id:
+            kb.inline_keyboard.insert(0, [InlineKeyboardButton(text="💬 Открыть чат на FunPay",
+                                                               url=f"https://funpay.com/chat/?node={chat_id}")])
+        await alerts.call_owner(
+            alerts.DISPUTE,
+            f"⚖️ <b>{_html.escape(why[:1].upper() + why[1:])}</b> — чат «{_html.escape(str(chat_name))}»\n\n"
+            f"<i>{body}</i>\n\nЗдесь решаете вы: бот в этот чат ничего необратимого не делает "
+            "(возвраты и публикации по нему — только после вашего ответа). Остальные заказы идут как обычно.",
+            kb, key=str(chat_id or ""))
+        try:
+            from modules import ad_autopost
+            ad_autopost.hold_chat(str(chat_id or ""), why)
+        except Exception as e:
+            logger.debug(f"hold_chat: {e}")
+    except Exception as e:
+        logger.warning(f"watch_disputes: {e}")
+
+
+def _quiet() -> bool:
+    from core import alerts
+    return alerts.quiet()
+
 
 @event_bus.on(Event.NEW_MESSAGE)
 async def notify_message(message) -> None:
@@ -198,6 +341,7 @@ async def notify_message(message) -> None:
         if not config_manager.settings.notifications.new_messages:
             logger.debug("notify_message: уведомления о сообщениях выключены")
             return
+        quiet = _quiet()     # автономия: переписку ведёт бот, вопросы без ответа — в сводке (core/digest.py)
 
         style = config_manager.settings.notification_style
         # Мультиаккаунт: свои id/имя и echo-проверка — через аккаунт-источник
@@ -227,6 +371,9 @@ async def notify_message(message) -> None:
         except Exception:
             pass
 
+        if is_own or by_bot:
+            from core.funpay_client import note_reply
+            note_reply(msg_chat_id)
         # Сообщения наши/нашего бота — уведомлять только если включено
         if (is_own or by_bot) and not style.show_own_messages:
             logger.info(
@@ -251,6 +398,12 @@ async def notify_message(message) -> None:
         chat_id   = getattr(message, "chat_id", None) or getattr(message, "node_id", None)
         chat_name = getattr(message, "chat_name", None) or getattr(message, "node_name", None) or "Чат"
         body      = (getattr(message, "text", "") or "")[:1000]
+        if quiet:
+            if not is_own and not by_bot and author_id != 0 and body:
+                from utils.fp_system import is_system_text
+                if not is_system_text(body):
+                    _spawn_unanswered(chat_id, chat_name, body, label=ad_label)
+            return
 
         # FunPayAPI хранит одну картинку в image_link, не в images
         image_link = getattr(message, "image_link", None)
@@ -329,7 +482,7 @@ async def notify_message(message) -> None:
 
 @event_bus.on(Event.NEW_ORDER)
 async def notify_new_order(order) -> None:
-    if not config_manager.settings.notifications.new_orders:
+    if not config_manager.settings.notifications.new_orders or _quiet():
         return
     if config_manager.settings.ad_flow.enabled and _is_ad_order(order):
         return  # всё о заказе — в одной карточке «📢 Куплена реклама» (modules/ad_orders.py)
@@ -356,7 +509,7 @@ async def notify_new_order(order) -> None:
 
 @event_bus.on(Event.ORDER_PAID)
 async def notify_order_paid(order) -> None:
-    if not config_manager.settings.notifications.order_paid:
+    if not config_manager.settings.notifications.order_paid or _quiet():
         return
     if config_manager.settings.ad_flow.enabled and _is_ad_order(order):
         return  # всё о заказе — в одной карточке «📢 Куплена реклама» (modules/ad_orders.py)
@@ -373,7 +526,7 @@ async def notify_order_paid(order) -> None:
 
 @event_bus.on(Event.ORDER_CONFIRMED)
 async def notify_order_confirmed(order) -> None:
-    if not config_manager.settings.notifications.order_confirmed:
+    if not config_manager.settings.notifications.order_confirmed or _quiet():
         return
     text = f"{_acc_tag(order)}{_e('👍 ')}<b>Заказ подтверждён</b>\n#{getattr(order, 'id', '?')}"
     await _send_to_all(text)
@@ -381,7 +534,7 @@ async def notify_order_confirmed(order) -> None:
 
 @event_bus.on(Event.ORDER_REFUNDED)
 async def notify_order_refunded(order) -> None:
-    if not config_manager.settings.notifications.order_refunded:
+    if not config_manager.settings.notifications.order_refunded or _quiet():
         return
     text = f"{_acc_tag(order)}{_e('↩️ ')}<b>Возврат средств</b>\n#{getattr(order, 'id', '?')}"
     await _send_to_all(text)
@@ -389,7 +542,7 @@ async def notify_order_refunded(order) -> None:
 
 @event_bus.on(Event.NEW_REVIEW)
 async def notify_review(review) -> None:
-    if not config_manager.settings.notifications.new_reviews:
+    if not config_manager.settings.notifications.new_reviews or _quiet():
         return
     stars    = int(getattr(review, "stars", 0) or 0)
     rev_text = (getattr(review, "text", "") or "")[:200]
@@ -400,7 +553,7 @@ async def notify_review(review) -> None:
 
 @event_bus.on("delivery_sent")
 async def notify_delivery(order, content: str) -> None:
-    if not config_manager.settings.notifications.delivery_sent:
+    if not config_manager.settings.notifications.delivery_sent or _quiet():
         return
     snippet = _html.escape(content[:80]) + ("..." if len(content) > 80 else "")
     text = (
@@ -413,7 +566,7 @@ async def notify_delivery(order, content: str) -> None:
 
 @event_bus.on(Event.LOT_LIFTED)
 async def notify_lift(report: str) -> None:
-    if not config_manager.settings.notifications.lot_lifted:
+    if not config_manager.settings.notifications.lot_lifted or _quiet():
         return
     # Если report уже содержит свой заголовок — отправляем как есть.
     # Если это просто короткая строка (без переносов) — добавляем префикс.
@@ -430,11 +583,21 @@ async def notify_started(account=None) -> None:
       1) 🚀 Бот включился
       2) Вы используете аккаунт <name>  (только если FunPay подключён)
     """
-    if not config_manager.settings.notifications.bot_started_stopped:
+    if not config_manager.settings.notifications.bot_started_stopped or _quiet():
         return
 
-    # Сообщение #1 — факт включения
-    await _send_to_all(f"{_e('🚀 ')}<b>Help Funpay by yasha запущен</b>")
+    # Сообщение #1 — факт включения (+ режим и теневой режим, чтобы было видно, что бот делает сам)
+    extra = ""
+    try:
+        from core import shadow
+        from modules import work_mode
+        extra = f"\nРежим: {work_mode.label()} (/manual · /auto · /autonomy)"
+        sl = shadow.status_line()
+        if sl:
+            extra += f"\n{_html.escape(sl)}"
+    except Exception:
+        pass
+    await _send_to_all(f"{_e('🚀 ')}<b>Help Funpay by yasha запущен</b>{extra}")
 
     # Сообщение #2 — перечисляем подключённые аккаунты FunPay
     names = []
@@ -464,6 +627,6 @@ async def notify_started(account=None) -> None:
 
 @event_bus.on(Event.BOT_STOPPED)
 async def notify_stopped() -> None:
-    if not config_manager.settings.notifications.bot_started_stopped:
+    if not config_manager.settings.notifications.bot_started_stopped or _quiet():
         return
     await _send_to_all(f"{_e('🛑 ')}<b>Help Funpay by yasha остановлен</b>")

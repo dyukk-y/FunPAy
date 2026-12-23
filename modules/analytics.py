@@ -18,7 +18,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import io
 import sqlite3
 import time
@@ -113,9 +112,14 @@ def _extract_order_fields(order) -> Dict[str, Any]:
 # Подписки на события заказов
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _history_on() -> bool:
+    a = config_manager.settings.analytics
+    return bool(a.enabled and a.save_orders_history)
+
+
 @event_bus.on(Event.NEW_ORDER)
 async def _on_new_order(order) -> None:
-    if not config_manager.settings.analytics.enabled:
+    if not _history_on():
         return
     f = _extract_order_fields(order)
     try:
@@ -136,6 +140,8 @@ async def _on_new_order(order) -> None:
 
 @event_bus.on(Event.ORDER_PAID)
 async def _on_paid(order) -> None:
+    if not _history_on():
+        return
     f = _extract_order_fields(order)
     try:
         with sqlite3.connect(DB_PATH) as con:
@@ -160,6 +166,8 @@ async def _on_paid(order) -> None:
 
 @event_bus.on(Event.ORDER_CONFIRMED)
 async def _on_confirmed(order) -> None:
+    if not _history_on():
+        return
     f = _extract_order_fields(order)
     try:
         with sqlite3.connect(DB_PATH) as con:
@@ -173,6 +181,8 @@ async def _on_confirmed(order) -> None:
 
 @event_bus.on(Event.ORDER_REFUNDED)
 async def _on_refunded(order) -> None:
+    if not _history_on():
+        return
     f = _extract_order_fields(order)
     try:
         with sqlite3.connect(DB_PATH) as con:

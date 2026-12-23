@@ -12,7 +12,6 @@ from typing import Optional
 import asyncio
 
 from config.settings import config_manager
-from core.event_bus import Event, event_bus
 from core.funpay_client import accounts_manager
 from utils.logger import logger
 

@@ -15,10 +15,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Optional, Tuple
+from typing import Optional
 
 from config.settings import config_manager
-from core.event_bus import event_bus
 from core.funpay_client import accounts_manager
 from utils.audit_log import audit
 from utils.logger import logger

@@ -6,9 +6,10 @@ aiogram==3.20.0
 aiohttp-socks>=0.8.0
 
 # FunPay API — встроена в проект (форк из FunPayCardinal с исправлениями).
-# ВАЖНО: жёстко требуется requests==2.28.1, beautifulsoup4 для парсинга
-requests==2.28.1
-requests_toolbelt==0.10.1
+# requests 2.28.1 тянул urllib3 1.26 с известными уязвимостями (pip-audit) — обновлено, тесты зелёные
+requests==2.34.2
+requests_toolbelt==1.0.0
+urllib3>=2.8.0
 beautifulsoup4>=4.12.0
 lxml>=4.9.0
 
@@ -18,7 +19,8 @@ pydantic>=2.10,<2.12
 # Логи
 loguru>=0.7.0
 
-# HTTP / прокси-валидация
+# HTTP / прокси-валидация. aiogram 3.20 ограничивает aiohttp < 3.12 — безопасная версия 3.14.5
+# ставится поверх из requirements-security.txt (см. Dockerfile и пояснение в том файле)
 aiohttp>=3.9.0
 
 # Системная информация (/sys команда)
@@ -29,6 +31,9 @@ python-dotenv>=1.0.0
 
 # Хэширование пароля админ-панели
 bcrypt>=4.2.0
+
+# Шифрование резервной копии в Telegram (BACKUP_KEY); +~8 МБ памяти, грузится только при копировании
+cryptography>=44.0.0,<52
 
 # Графики аналитики (PNG-чарты в Telegram)
 matplotlib>=3.7.0

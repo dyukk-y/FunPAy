@@ -349,6 +349,7 @@ async def _run_job(job: Job, progress: ProgressCb) -> Report:
 
     # ── Счётчик: одно число и одна дата на все лоты ───────────────────────
     values: Dict[str, str] = {}
+    counted_ids: List[str] = []
     if rx is not None and loaded:
         ts = now_msk()
         today = ts.strftime("%d.%m.%Y")
@@ -362,21 +363,25 @@ async def _run_job(job: Job, progress: ProgressCb) -> Report:
             counts = [c for _, c in found if c is not None]
             today_counts = [c for d, c in found if d == today and c is not None]
             rc = cfg.counter
+            # Дефект 14: прибавляем реальное число закрытых заказов (а не случайное); нет продаж — только дата
+            from core import sales_ledger
+            if not job.dry_run:
+                await sales_ledger.sync_from_funpay()
+            new_sales = sales_ledger.uncounted()
             if today_counts and not job.force_counter:
                 target = max(today_counts)       # сегодня уже обновляли — не прибавляем второй раз
+                new_sales = []
             else:
                 if rc.count_manual and rc.count is not None:
                     base = rc.count
                 else:
                     base = max(counts + ([rc.count] if rc.count is not None else []), default=0)
-                lo, hi = sorted((max(0, rc.inc_min), max(0, rc.inc_max)))
-                target = base + random.randint(lo, hi)
+                target = base + len(new_sales)
+            counted_ids = list(new_sales)
             values = {"date": today, "time": ts.strftime("%H:%M"), "count": str(target)}
             old = max(counts, default=None)
-            if job.dry_run and not (today_counts and not job.force_counter):
-                shown = f"<b>{base + lo}…{base + hi}</b> (случайно)"
-            else:
-                shown = f"<b>{target}</b>"
+            shown = f"<b>{target}</b>" + (f" (+{len(new_sales)} закрытых заказов)" if new_sales else
+                                           " (новых закрытых заказов нет — меняется только дата)")
             rep.counter_info = (f"🔢 Счётчик: {old if old is not None else '—'} → {shown}, "
                                 f"дата: <b>{today}, {values['time']} МСК</b>")
             if today_counts and not job.force_counter:
@@ -454,6 +459,9 @@ async def _run_job(job: Job, progress: ProgressCb) -> Report:
         cfg.counter.count = int(values["count"])
         cfg.counter.count_manual = False
         config_manager.save()
+        if saved_any_counter:
+            from core import sales_ledger
+            sales_ledger.mark_counted(counted_ids)     # эти продажи уже в числе — второй раз не прибавим
     return rep
 
 

@@ -219,12 +219,25 @@ def _admins() -> List[int]:
     return list(config_manager.settings.telegram.admin_ids)
 
 
+def _quiet_skip(e: dict) -> bool:
+    """Автономия (тихий режим): заказ ведёт бот — карточку не присылаем (всё есть в /ads и в сводке).
+    Заказ передан вам (проверка, «опубликую сам», автоповторы закончились) — присылаем."""
+    try:
+        from core import alerts
+        from modules import ad_fsm
+        return alerts.quiet() and ad_fsm.owner(e) != ad_fsm.HUMAN
+    except Exception:
+        return False
+
+
 async def send(order_id: str) -> None:
     """Первая отправка карточки (после оплаты)."""
     from modules import ad_orders as ad
     e = ad.get(order_id)
     bot = _bot()
     if not e or bot is None:
+        return
+    if _quiet_skip(e):
         return
     msgs = dict(e.get("card_msgs") or {})
     for uid in _admins():

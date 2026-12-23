@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -74,6 +73,34 @@ import re as _re_mod
 _PRIVATE_NODE_RX = _re_mod.compile(r"^users-\d+-\d+$")
 
 
+
+def _log_dispatch_error(fut) -> None:
+    """Событие FunPay упало при обработке — пишем в лог (иначе ошибка терялась бы молча)."""
+    try:
+        exc = fut.exception()
+    except BaseException:          # отменено при остановке бота — это нормально
+        return
+    if exc is not None:
+        logger.error(f"Обработка события FunPay упала: {type(exc).__name__}: {exc}")
+
+# Когда в чат последний раз писали мы (бот или вы с сайта) — для «вопросов без ответа» в сводке
+_last_reply: Dict[str, float] = {}
+
+
+def note_reply(chat_id, ts: Optional[float] = None) -> None:
+    import time as _t
+    if chat_id is None:
+        return
+    _last_reply[str(chat_id)] = ts or _t.time()
+    if len(_last_reply) > 2000:
+        for k in sorted(_last_reply, key=_last_reply.get)[:500]:
+            _last_reply.pop(k, None)
+
+
+def last_reply(chat_id) -> float:
+    return _last_reply.get(str(chat_id), 0.0)
+
+
 class FunPayClient:
     """
     Высокоуровневая обёртка над FunPayAPI — один клиент на один FunPay-аккаунт.
@@ -104,6 +131,10 @@ class FunPayClient:
         self._activity_without_new_message: int = 0
         self._old_mode_fallback: bool = False
         self._fallback_last_emitted: Dict[int, str] = {}  # chat_id → последний эмитнутый текст
+        # Контроль опроса (дефект 3): runner.listen глотает ошибки — следим за последним УСПЕШНЫМ ответом
+        import time as _t
+        self.last_poll_ok: float = _t.time()
+        self._poll_reconnect_ts: float = 0.0
 
     # ─── Настройки этого аккаунта ─────────────────────────────────────────────
 
@@ -283,6 +314,8 @@ class FunPayClient:
             logger.error(f"Ошибка инициализации Runner: {e}")
             self.runner = None
             return
+        self._track_polling(self.runner)
+        self.last_poll_ok = _t.time()
 
         # Сохраняем главный asyncio-цикл — из него мы будем планировать
         # обработку событий, которые ловит listen() в фоновом потоке
@@ -308,6 +341,77 @@ class FunPayClient:
         )
         listen_thread.start()
         logger.info("FunPay listen-поток запущен")
+
+        # Сторож опроса: 3 мин без успешного ответа → переподключение, 10 мин → перезапуск бота
+        threading.Thread(target=self._poll_watch_thread, name="FunPayPollWatch", daemon=True).start()
+
+        # Сверка с FunPay: заказы, оплаченные пока бот был выключен, и пропущенные сообщения
+        try:
+            from core import reconcile
+            reconcile.start(self)
+        except Exception as e:
+            logger.warning(f"Сверка с FunPay не запущена: {e}")
+
+    # ─── Контроль опроса (дефект 3) ────────────────────────────────────────────
+
+    POLL_CHECK_SEC = 15
+    POLL_RECONNECT_SEC = 180
+    POLL_RESTART_SEC = 600
+
+    def _track_polling(self, runner) -> None:
+        """Каждый успешный запрос событий отмечает время (ошибки runner.listen глотает молча)."""
+        orig = runner.get_updates
+
+        def tracked(*a, **k):
+            res = orig(*a, **k)
+            import time as _t
+            self.last_poll_ok = _t.time()
+            return res
+        runner.get_updates = tracked
+
+    def _poll_watch_step(self, now: float) -> str:
+        if not self._running:
+            return "stopped"
+        silent = now - self.last_poll_ok
+        if silent >= self.POLL_RESTART_SEC:
+            self._restart_process(f"FunPay не отвечает на опрос {int(silent // 60)} мин — бот перезапущен")
+            return "restart"
+        if silent >= self.POLL_RECONNECT_SEC:
+            if now - self._poll_reconnect_ts < self.POLL_RECONNECT_SEC:
+                return "wait"
+            self._poll_reconnect_ts = now
+            logger.warning(f"[{self.alias}] FunPay не отвечает на опрос {int(silent)} с — переподключаюсь")
+            try:
+                self.account.get(update_phpsessid=True)
+                logger.info(f"[{self.alias}] сессия FunPay обновлена")
+            except Exception as e:
+                logger.warning(f"[{self.alias}] переподключение не удалось: {type(e).__name__}: {str(e)[:120]}")
+            return "reconnect"
+        return "ok"
+
+    def _poll_watch_thread(self) -> None:
+        import time as _t
+        while self._running:
+            _t.sleep(self.POLL_CHECK_SEC)
+            try:
+                self._poll_watch_step(_t.time())
+            except Exception as e:
+                logger.debug(f"poll watch: {e}")
+
+    def _restart_process(self, why: str) -> None:
+        logger.critical(why)
+        try:
+            from utils.health import record_crash
+            record_crash(why)
+        except Exception:
+            pass
+        try:
+            import logging
+            logging.shutdown()
+        except Exception:
+            pass
+        import os as _os
+        _os._exit(1)
 
     def _runner_loop_thread(self) -> None:
         """
@@ -356,7 +460,8 @@ class FunPayClient:
                             self._dispatch(ev),
                             self._main_loop,
                         )
-                        # Не ждём future — но логируем если оно сразу упало
+                        # Не ждём future, но ошибку обработки события не теряем молча
+                        future.add_done_callback(_log_dispatch_error)
                     except Exception as e:
                         logger.error(f"Не удалось запланировать _dispatch: {e}")
                 else:
@@ -408,16 +513,37 @@ class FunPayClient:
             logger.exception(f"❌ _dispatch упал: {type(e).__name__}: {e}")
 
     def _should_emit_paid(self, order) -> bool:
-        """True только для ПЕРВОГО события об оплате конкретного заказа."""
+        """True только для ПЕРВОГО события об оплате конкретного заказа — в том числе после перезапуска
+        (отметка в data/state.db: событие опроса и сверка не обработают заказ дважды)."""
         oid = str(getattr(order, "id", "") or "")
         if not oid:
             return True  # без id дедупить нечем — пропускаем как есть
         if oid in self._emitted_paid:
             return False
+        try:
+            from core import reconcile
+            if not reconcile.claim_order(self, oid):
+                self._emitted_paid[oid] = True
+                return False
+        except Exception as e:
+            logger.warning(f"Отметка заказа #{oid} в базе не удалась ({e}) — дедуп только в памяти")
         self._emitted_paid[oid] = True
         # Ограничиваем память — храним последние 2000 заказов
         while len(self._emitted_paid) > 2000:
             self._emitted_paid.popitem(last=False)
+        return True
+
+    async def emit_paid_order(self, order, source: str = "событие") -> bool:
+        """Запустить обычный путь оплаченного заказа (NEW_ORDER + ORDER_PAID), если он ещё не обработан."""
+        try:
+            setattr(order, "_palto_acc", self.index)
+        except Exception:
+            pass
+        if not self._should_emit_paid(order):
+            return False
+        logger.info(f"💰 Заказ #{getattr(order, 'id', '?')} ({source}): {str(getattr(order, 'description', ''))[:60]}")
+        await event_bus.emit(Event.NEW_ORDER, order)
+        await event_bus.emit(Event.ORDER_PAID, order)
         return True
 
     async def _dispatch_inner(self, ev: Any) -> None:
@@ -426,11 +552,10 @@ class FunPayClient:
         чем сравнение по type(ev).__name__.
         """
         try:
-            from FunPayAPI.common.enums import EventTypes, OrderStatuses, MessageTypes
+            from FunPayAPI.common.enums import EventTypes, OrderStatuses
         except ImportError:
             EventTypes = None
             OrderStatuses = None
-            MessageTypes = None
 
         ev_type = getattr(ev, "type", None)
         type_name = getattr(ev_type, "name", None) or type(ev).__name__
@@ -542,7 +667,8 @@ class FunPayClient:
         import time as _t
         now = _t.time()
 
-        if not self._old_mode_fallback:
+        forced = bool(config_manager.settings.legacy_message_mode.enabled)   # «устаревший режим» в меню
+        if not self._old_mode_fallback and not forced:
             if now - self._last_new_message_ts < self.FALLBACK_AFTER_SEC:
                 return
             self._activity_without_new_message += 1
@@ -571,6 +697,14 @@ class FunPayClient:
         author = getattr(msg, "author", "?")
         text = (getattr(msg, "text", "") or "")[:60]
         cid = getattr(msg, "chat_id", "?")
+        # Одно сообщение — одна обработка: событие опроса и сверка (дочитывание истории) не дублируют друг друга
+        try:
+            from core import reconcile
+            if not reconcile.claim_message(self, cid, getattr(msg, "id", 0)):
+                logger.debug(f"Сообщение {getattr(msg, 'id', '?')} в чате {cid} уже обработано — пропуск")
+                return
+        except Exception as e:
+            logger.debug(f"claim_message: {e}")
         logger.info(f"📨 Новое сообщение в чате {cid} от {author}: {text}")
 
         # Если это отзыв (NEW_FEEDBACK) — эмитим NEW_REVIEW
@@ -648,6 +782,7 @@ class FunPayClient:
             return
         bucket = self._recent_outgoing.setdefault(chat_id, [])
         bucket.append((text_norm, _t.time()))
+        note_reply(chat_id)
         # Чистим хвост старше 60 сек
         cutoff = _t.time() - 60
         self._recent_outgoing[chat_id] = [(t, ts) for t, ts in bucket if ts > cutoff]
@@ -830,7 +965,8 @@ class FunPayClient:
             try:
                 # update_last_saved_message=False — иначе FunPayAPI попытается
                 # обновить кэш и упадёт с "'NoneType' object has no attribute 'text'"
-                self.account.send_message(cid, text, update_last_saved_message=False)
+                extra = {"leave_as_unread": True} if config_manager.settings.read_receipt.enabled else {}
+                self.account.send_message(cid, text, update_last_saved_message=False, **extra)
                 self._register_outgoing(cid, text)
                 return True
 
@@ -845,12 +981,19 @@ class FunPayClient:
             except Exception as e:
                 err_str = str(e)
                 err_type = type(e).__name__
-                # Запрос ушёл, но ответ не дождались — сообщение скорее всего
-                # доставлено. Повтор отправил бы покупателю дубль.
-                if "ReadTimeout" in err_type or "Read timed out" in err_str:
-                    self._register_outgoing(cid, text)
-                    logger.warning(f"send_message({cid}): FunPay не ответил вовремя — считаю отправленным, без повтора")
-                    return True
+                # Запрос ушёл, но ответ не дождались: дошло ли сообщение — НЕИЗВЕСТНО.
+                # Не гадаем: смотрим историю чата. Есть — готово (без дубля), нет — повторяем.
+                if self._ambiguous_send_error(err_type, err_str):
+                    seen = self._delivered_per_history(cid, text)
+                    if seen is True:
+                        self._register_outgoing(cid, text)
+                        logger.warning(f"send_message({cid}): FunPay не ответил вовремя, но сообщение есть в чате — "
+                                       "без повтора")
+                        return True
+                    logger.warning(f"send_message({cid}): FunPay не ответил вовремя, сообщения в чате "
+                                   f"{'нет' if seen is False else 'проверить не удалось'} — повторяю")
+                    last_err = f"{err_type} (статус неизвестен)"
+                    continue
 
                 # Тихие коды — обычное состояние, не пишем WARNING
                 if any(k in err_str for k in (
@@ -867,6 +1010,45 @@ class FunPayClient:
 
         logger.warning(f"send_message({cid}): не доставлено после {attempts} попыток: {last_err}")
         return False
+
+    @staticmethod
+    def _ambiguous_send_error(err_type: str, err_str: str) -> bool:
+        """Запрос мог дойти до FunPay, но ответа нет: доставку надо проверить, а не предполагать."""
+        markers = ("ReadTimeout", "Read timed out", "RemoteDisconnected", "Connection aborted",
+                   "ChunkedEncodingError", "IncompleteRead")
+        return any(m in err_type or m in err_str for m in markers)
+
+    @staticmethod
+    def _norm_text(t: Optional[str]) -> str:
+        import re as _re
+        return _re.sub(r"\s+", " ", (t or "").replace("\u2061", "").replace("\u2064", "")).strip()
+
+    def _delivered_per_history(self, cid, text: str, tail: int = 6, pauses=(2, 5, 10)) -> Optional[bool]:
+        """
+        Есть ли это сообщение (от нас) среди последних сообщений чата.
+        True — есть, False — нет, None — историю получить не удалось.
+        """
+        import time as _t
+        want = self._norm_text(text)
+        own = getattr(self.account, "id", None)
+        for pause in pauses:
+            if pause:
+                _t.sleep(pause)
+            try:
+                hist = self.account.get_chats_histories({cid: None})
+                msgs = hist.get(cid)
+                if msgs is None and len(hist) == 1:          # «users-…» FunPay вернул под числовым id
+                    msgs = next(iter(hist.values()))
+            except Exception as e:
+                logger.debug(f"send_message({cid}): история для проверки не получена: {e}")
+                continue
+            if not msgs:
+                continue
+            for m in list(msgs)[-tail:]:
+                if (own is None or getattr(m, "author_id", None) == own) and self._norm_text(getattr(m, "text", "")) == want:
+                    return True
+            return False
+        return None
 
     def get_chat_name(self, chat_id) -> Optional[str]:
         """Возвращает имя чата из кэша аккаунта."""
@@ -889,6 +1071,18 @@ class FunPayClient:
 # ──────────────────────────────────────────────────────────────────────────────
 # Мультиаккаунт: менеджер клиентов
 # ──────────────────────────────────────────────────────────────────────────────
+
+RECONNECT_MIN_SEC = 10
+RECONNECT_MAX_SEC = 600
+
+
+def reconnect_delays():
+    """Паузы между попытками подключения: 10 с, 20 с, 40 с … не больше 10 минут — без ограничения попыток."""
+    d = RECONNECT_MIN_SEC
+    while True:
+        yield d
+        d = min(d * 2, RECONNECT_MAX_SEC)
+
 
 class FunPayAccountsManager:
     """
@@ -924,9 +1118,53 @@ class FunPayAccountsManager:
                 await cl.start_polling()
                 logger.info(f"[{cl.alias}] аккаунт подключён и поллится")
             else:
-                logger.error(f"[{cl.alias}] FunPay не подключился: {message}")
+                logger.error(f"[{cl.alias}] FunPay не подключился: {message} — буду переподключаться в фоне")
+                self._spawn_reconnect(cl)
             results.append((cl, ok, message))
         return results
+
+    def _spawn_reconnect(self, cl: "FunPayClient") -> None:
+        tasks = self.__dict__.setdefault("_reconnect_tasks", {})
+        t = tasks.get(id(cl))
+        if t is not None and not t.done():
+            return
+        tasks[id(cl)] = asyncio.get_running_loop().create_task(self._reconnect_forever(cl),
+                                                               name=f"funpay-reconnect-{cl.index}")
+
+    async def _reconnect_forever(self, cl: "FunPayClient") -> None:
+        """FunPay недоступен при старте — пробуем снова и снова (10 с → 10 мин), пока не подключимся."""
+        loop = asyncio.get_running_loop()
+        attempt = 0
+        for delay in reconnect_delays():
+            await asyncio.sleep(delay)
+            if cl.account is not None and cl._running:
+                return
+            if cl not in self.all() or not cl._cfg().golden_key or (cl.acc_cfg is not None and not cl.acc_cfg.enabled):
+                return
+            attempt += 1
+            try:
+                ok, message = await loop.run_in_executor(None, cl.connect)
+            except Exception as e:
+                ok, message = False, f"{type(e).__name__}: {e}"
+            if ok:
+                await cl.start_polling()
+                logger.info(f"[{cl.alias}] ✅ FunPay подключился (попытка {attempt + 1})")
+                try:
+                    await event_bus.emit("funpay_connected", cl)
+                except Exception as e:
+                    logger.debug(f"funpay_connected: {e}")
+                try:
+                    from bot.handlers import golden_key as gk
+                    if gk._down_notified:            # вам писали «FunPay не подключён» — сообщаем, что всё снова в порядке
+                        gk._down_notified = False
+                        from modules.notifications import _send_to_all
+                        await _send_to_all(f"✅ {self.tag(index=cl.index)}FunPay снова на связи — продолжаю работу. "
+                                           "Заказы, оплаченные за это время, обработаю по сверке.")
+                except Exception:
+                    pass
+                return
+            logger.warning(f"[{cl.alias}] FunPay всё ещё недоступен ({str(message)[:120]}) — "
+                           f"следующая попытка через {min(delay * 2, RECONNECT_MAX_SEC)} с")
 
     def stop_all(self) -> None:
         for cl in self.all():

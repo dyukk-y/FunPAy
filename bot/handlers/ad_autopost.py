@@ -1,7 +1,6 @@
 """Кнопки управления автопубликацией (карточки заказов и /ads)."""
 from __future__ import annotations
 
-import html
 
 from aiogram import F, Router, types
 from aiogram.fsm.context import FSMContext
@@ -69,6 +68,7 @@ async def ap_ok(c: types.CallbackQuery) -> None:
         return
     await c.answer("Одобрено")
     await _strip_kb(c)
+    ap.owner_approved_content(_oid(c))         # вы проверили этот пост — проверка содержания его не держит
     await ap.request_publish(_oid(c), approved=True)
 
 

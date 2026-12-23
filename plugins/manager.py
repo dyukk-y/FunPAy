@@ -11,14 +11,13 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from config.settings import config_manager
 from core.event_bus import event_bus
-from core.funpay_client import funpay_client
 from utils.logger import logger
 
-from plugins.api import PluginAPI, PluginScheduler
+from plugins.api import PluginAPI
 
 
 # ──────────────────────────────────────────────────────────────────────────────

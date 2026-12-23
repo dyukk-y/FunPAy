@@ -26,9 +26,62 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
+          pip install --no-deps -r requirements-security.txt
 
       - name: Compile all sources
         run: python -m compileall -q bot config core modules utils plugins FunPayAPI main.py check.py
 
       - name: Run offline tests
-        run: pytest tests/ -v
+        run: pytest tests/ -q -rf --ignore=tests/test_simulation.py
+
+      - name: Simulation — 500 orders (section 8)
+        run: pytest tests/test_simulation.py -q -s -p no:cacheprovider 2>&1 | grep -E "Симуляция|passed|failed|Error|^E " ; exit ${PIPESTATUS[0]}
+        shell: bash
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ruff
+        run: |
+          pip install ruff
+          ruff check .
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies (as in Dockerfile)
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          pip install -r requirements.txt
+          pip install --no-deps -r requirements-security.txt
+      - name: pip-audit
+        # CVE-2026-137940 (pillow, нужен только matplotlib для графиков /stats): исправленной версии нет,
+        # бот не открывает присланные картинки через pillow — см. DECISIONS.md, этап 4
+        run: pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t funpay-bot:ci .
+      - name: Self-test inside the image (no secrets, empty data/)
+        run: docker run --rm -e NO_SUPERVISOR=1 funpay-bot:ci python main.py --selftest
+      - name: Memory — peak RSS of the self-test must stay under 180 MB
+        run: |
+          docker run --rm funpay-bot:ci sh -c 'python - <<"EOF"
+          import resource, subprocess, sys
+          subprocess.run([sys.executable, "main.py", "--selftest"], check=True, capture_output=True)
+          peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
+          print(f"Пик памяти самопроверки: {peak:.0f} МБ")
+          sys.exit(0 if peak < 180 else 1)
+          EOF'
