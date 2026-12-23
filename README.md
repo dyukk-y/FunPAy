@@ -181,6 +181,10 @@ journalctl -u funpaybot -f   # следить за логами
 | Команда | Описание |
 |---|---|
 | `/menu` | Главное меню бота |
+| `/auto` / `/manual` | 🤖 Автоматический / ✋ ручной режим |
+| `/ads` | Реклама: заказы, канал, проверка постов |
+| `/digest` | 📰 Сводка за последние сутки (сама приходит в `DIGEST_AT`) |
+| `/health` | 🩺 Самопроверка: FunPay, место и память, права в канале, паузы из-за ошибок |
 | `/profile` | Статистика аккаунта FunPay |
 | `/balance` | Текущий баланс |
 | `/restart` | Перезапуск бота |
@@ -197,8 +201,8 @@ journalctl -u funpaybot -f   # следить за логами
 | `/sys` | Системная инфа (CPU / RAM / uptime) |
 | `/about` | О боте и версии |
 | `/watermark` | Сменить водяной знак |
-| `/check_updates` | Проверить обновления (без установки) |
-| `/update` | Обновить бота с GitHub (только изменённые файлы) |
+| `/check_updates` | Что нового в GitHub и прошли ли там тесты (без установки) |
+| `/update` | Обновить бота целиком с пробным запуском и автооткатом (`/update force` — без проверки тестов) |
 | `/plugins` | Каталог плагинов |
 | `/power_off` | Остановить бота |
 
@@ -296,8 +300,19 @@ funpaybot/
 ├── config/
 │   └── settings.py                # все Pydantic-модели настроек
 ├── core/
+│   ├── app.py                     # запуск бота (вынесено из main.py) и самопроверка --selftest
 │   ├── event_bus.py               # async event bus
 │   ├── funpay_client.py           # обёртка над FunPayAPI
+│   ├── state_db.py                # data/state.db (SQLite, транзакции, копия .bak)
+│   ├── actions.py                 # очередь исходящих действий: ровно один раз, повторы до 72 ч
+│   ├── reconcile.py               # сверка заказов и сообщений с FunPay
+│   ├── decisions.py               # журнал решений бота, теневой режим
+│   ├── refunds.py                 # возвраты с лимитами
+│   ├── moderation.py              # проверка содержания поста
+│   ├── alerts.py                  # вызов владельца только в 6 случаях
+│   ├── digest.py                  # ежедневная сводка
+│   ├── breaker.py                 # предохранитель: пауза при ошибках подряд
+│   ├── selfcheck.py               # ежечасная самопроверка (разбор FunPay, ресурсы, канал)
 │   └── proxy_check.py             # валидация golden_key / прокси
 ├── bot/
 │   ├── keyboards.py               # все inline-клавиатуры
@@ -325,7 +340,15 @@ funpaybot/
 │   ├── order_reactions.py
 │   ├── lot_descriptions.py
 │   ├── analytics.py
-│   └── notifications.py
+│   ├── notifications.py
+│   ├── ad_orders.py               # заказы рекламы: карточка, срок, ссылка
+│   ├── ad_fsm.py                  # автомат состояний заказа и таймеры
+│   ├── ad_autopost.py             # сбор поста в чате FunPay, команды покупателя
+│   ├── ad_parse.py                # разбор сообщений покупателя
+│   ├── ad_channel.py              # права в канале, ссылки на посты
+│   ├── ad_publish.py              # публикация и управление постом
+│   ├── ad_scheduler.py            # очередь, напоминания, удаление по сроку
+│   └── work_mode.py               # 🤖 авто / ✋ ручной режим
 ├── plugins/
 │   ├── manager.py
 │   └── api.py
@@ -343,9 +366,15 @@ funpaybot/
 │   ├── audit_log.py
 │   ├── error_reporter.py
 │   ├── totp.py
+│   ├── updater.py                 # обновление с GitHub: скачать, проверить, передать сторожу
+│   ├── update_guard.py            # сторож обновлений: переключение и автооткат
+│   ├── tg_backup.py               # зашифрованная резервная копия в Telegram
+│   ├── health.py                  # зависания, причины сбоев, память
+│   ├── shutdown.py                # аккуратная остановка по SIGTERM
 │   └── proxy_keepalive.py
 └── data/                          # создаётся автоматически
     ├── config.json                # настройки (в .gitignore)
+    ├── state.db                   # заказы, очередь действий, журнал решений
     ├── analytics.db
     ├── delivery_files/            # ключи для автовыдачи
     └── logs/

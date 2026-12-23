@@ -221,10 +221,16 @@ async def _moderate(order_id: str, e: dict, p: dict) -> bool:
     p["mod_rejects"] = n
     if n > MOD_FIX_ATTEMPTS:
         from core import refunds
-        p.update(stage=PAUSED, prev_stage=p.get("stage"), stage_ts=now_ts, handoff="content")
+        p.update(stage=PAUSED, prev_stage=p.get("stage"), stage_ts=now_ts)
         _save_post(order_id, p)
         res = await refunds.refund(order_id, e.get("acc", 0), e.get("price"),
                                    f"пост не прошёл проверку {n} раза: {v.reason}", "content")
+        if res == refunds.OWNER:            # выше лимита / спор — решаете вы; иначе бот довёл заказ сам
+            cur = ad.get(order_id)
+            if cur:
+                pc = _post(cur)
+                pc["handoff"] = "content"
+                _save_post(order_id, pc)
         if res in (refunds.DONE, refunds.QUEUED, refunds.ALREADY):
             await ad._send_to_buyer(e, f"К сожалению, пост снова не прошёл проверку: {v.reason}. Опубликовать его "
                                        "мы не можем, поэтому отменил заказ и "

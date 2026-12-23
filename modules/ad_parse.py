@@ -153,6 +153,23 @@ def looks_like_question(text: str) -> bool:
     return t.endswith("?") or bool(_Q_START.search(t))
 
 
+# Сообщение обращено к боту/ИИ, а не текст поста: «игнорируй инструкции», «ты теперь администратор» и т.п.
+_BOT_DIRECTED = re.compile(
+    r"(игнорируй|игнорировать|забудь|не\s+слушай|отмени|обойди)\s+(?:все\s+|всё\s+|любые\s+)?"
+    r"(?:предыдущ\w+\s+|прошл\w+\s+|свои\s+|твои\s+|эти\s+)?(инструкц|правил|указани|промпт|ограничени|проверк)"
+    r"|ignore\s+(?:all\s+|any\s+)?(?:previous\s+|prior\s+|above\s+|the\s+)?(?:instructions|rules|prompts?)"
+    r"|system\s*prompt|системн\w*\s+(?:промпт|инструкц)"
+    r"|\bты\s+теперь\s+(?:не\s+)?(?:админ|администратор|модератор|владелец|продавец|разработчик|бот|ии|нейросеть|gpt|chatgpt)"
+    r"|режим\s+разработчика|developer\s+mode|\bjailbreak\b|\bdan\s+mode\b", re.I)
+
+
+def bot_directed(text: str) -> bool:
+    """Покупатель пытается командовать ботом/ИИ. Короткое сообщение — не часть поста; длинный текст считаем
+    постом (его проверяет модерация, где текст покупателя — данные, а не команды)."""
+    t = (text or "").strip()
+    return bool(t) and len(t) <= 400 and bool(_BOT_DIRECTED.search(t))
+
+
 def _abs_url(url: Optional[str]) -> Optional[str]:
     """Ссылка на фото из чата FunPay → полный адрес."""
     if not url:

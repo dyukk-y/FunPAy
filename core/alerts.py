@@ -42,7 +42,14 @@ def _db():
     return ad_orders._store().db()
 
 
+# База не пишется (диск полон, случай 6) — состояние вызовов держим в памяти, чтобы правило
+# «не чаще раза в 6 часов» работало и тогда; запишется в базу при следующем удачном сохранении
+_mem: Dict[str, object] = {}
+
+
 def _kv_get(key: str, default=None):
+    if key in _mem:
+        return _mem[key]
     try:
         v = _db().kv_get(key)
         return default if v is None else v
@@ -53,8 +60,10 @@ def _kv_get(key: str, default=None):
 def _kv_set(key: str, value) -> None:
     try:
         _db().kv_set(key, value)
+        _mem.pop(key, None)
     except Exception as e:
-        logger.debug(f"alerts kv: {e}")
+        _mem[key] = value
+        logger.warning(f"alerts: база не пишется ({type(e).__name__}) — помню в памяти")
 
 
 def _log(kind: str, detail: str, order_id: Optional[str] = None) -> None:
