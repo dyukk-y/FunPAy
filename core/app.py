@@ -235,6 +235,11 @@ def build_bot_and_dispatcher(session=None):
     from config.settings import config_manager
     bot = Bot(token=config_manager.settings.telegram.token,
               default=DefaultBotProperties(parse_mode=ParseMode.HTML), session=session)
+    try:
+        from core.conflict import ConflictWatch
+        bot.session.middleware(ConflictWatch())     # две копии бота с одним токеном → вызов владельца
+    except Exception as e:
+        logger.debug(f"conflict watch: {e}")
     dp = Dispatcher(storage=MemoryStorage())
     setup_dispatcher(dp)
     return bot, dp
@@ -403,7 +408,7 @@ SELFTEST_MODULES = (
     "modules.ad_parse", "modules.ad_channel", "modules.ad_publish", "modules.ad_scheduler",
     "modules.work_mode", "modules.lot_texts", "modules.ai_assistant", "modules.auto_lift",
     "modules.online_keeper", "modules.auto_deactivation", "modules.auto_withdraw", "modules.anti_dumping",
-    "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
+    "core.conflict", "utils.keyed_locks", "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
     "core.alerts", "core.breaker", "core.digest", "core.selfcheck", "bot.handlers.alerts",
     "core.shadow", "bot.handlers.shadow",
     "plugins.manager",
