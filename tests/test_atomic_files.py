@@ -91,3 +91,34 @@ def test_greeted_file_does_not_grow_forever(tmp_path, monkeypatch):
     assert sent == [777] and set(left) == {"fresh", "777"}            # месячной давности отметки выброшены
     asyncio.run(g.handle_new_chat(SimpleNamespace(id=777, name="Buyer", last_by_bot=False)))
     assert sent == [777]                                               # пауза 2 дня по-прежнему действует
+
+
+def test_auto_restore_survives_one_bad_lot(tmp_path, monkeypatch):
+    """Ошибка на одном лоте не останавливает возврат в продажу остальных и сам цикл."""
+    import asyncio
+    import modules.auto_deactivation as d
+    import modules.auto_delivery as ad
+    from config.settings import config_manager
+    monkeypatch.setattr(config_manager.settings.auto_restore, "enabled", True)
+    monkeypatch.setattr(d, "DEACT_PATH", tmp_path / "deact.json")
+    d._save([{"lot_id": "1", "acc": 0}, {"lot_id": "2", "acc": 0}])
+    monkeypatch.setattr(d.accounts_manager, "connected_clients", lambda: [object()])
+
+    def keys(lot_id):
+        if lot_id == "1":
+            raise ValueError("битый файл ключей")
+        return 5
+    monkeypatch.setattr(ad, "get_remaining_keys", keys)
+    activated = []
+
+    async def activate(lot_id, client=None):
+        activated.append(lot_id)
+    monkeypatch.setattr(d, "activate_lot", activate)
+    r = d.AutoRestore()
+    r._running = True
+
+    async def stop_after_first(sec):
+        r._running = False
+    monkeypatch.setattr(d.asyncio, "sleep", stop_after_first)
+    asyncio.run(r._loop())
+    assert activated == ["2"]

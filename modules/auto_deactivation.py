@@ -130,10 +130,17 @@ class AutoRestore:
         while self._running:
             cfg = config_manager.settings.auto_restore
             on = cfg.enabled or config_manager.settings.autonomy.enabled   # пополнили ключи — лот снова в продаже
+            # Одна ошибка (FunPay не ответил, битый файл ключей) не должна останавливать цикл до перезапуска —
+            # иначе выключенные лоты так и остаются выключенными
             if on and accounts_manager.connected_clients():
                 for entry in _load():
-                    if get_remaining_keys(entry["lot_id"]) > 0:
-                        await activate_lot(entry["lot_id"])
+                    try:
+                        if get_remaining_keys(entry["lot_id"]) > 0:
+                            await activate_lot(entry["lot_id"])
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.warning(f"auto_restore: лот {entry.get('lot_id')}: {e}")
             await asyncio.sleep(max(60, cfg.check_interval_minutes) * 60)
 
 
