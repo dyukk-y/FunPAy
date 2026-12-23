@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import random
 import shutil
@@ -237,6 +238,38 @@ def missing_requirements(text: str) -> List[str]:
         if req.specifier and not req.specifier.contains(ver, prereleases=True):
             missing.append(f"{line} (установлено {ver})")
     return missing
+
+
+def missing_installed() -> List[str]:
+    """Чего из requirements самого проекта не хватает в установленных пакетах. Бывает, если файлы
+    обновили без пересборки (например, старой командой /update)."""
+    out: List[str] = []
+    for name in REQ_FILES:
+        p = PROJECT_ROOT / name
+        if p.exists():
+            out += missing_requirements(p.read_text(encoding="utf-8", errors="replace"))
+    return out
+
+
+async def check_installed() -> List[str]:
+    """При запуске: не хватает библиотек — один раз сказать владельцу, что нужна пересборка."""
+    try:
+        miss = await asyncio.get_running_loop().run_in_executor(None, missing_installed)
+    except Exception as e:
+        logger.debug(f"updater: проверка библиотек: {e}")
+        return []
+    if miss:
+        logger.warning("Не установлены библиотеки этой версии: " + "; ".join(miss))
+        try:
+            from core import alerts
+            await alerts.inform("📦 <b>Бот обновлён без пересборки</b> — не хватает библиотек:\n"
+                                + "\n".join(f"• <code>{html.escape(m)}</code>" for m in miss[:8])
+                                + "\n\nБот работает, но без них нет исправлений безопасности и шифрования "
+                                  "копии. Пересоберите проект в панели хостинга (кнопка «Пересобрать»).",
+                                kind="deps")
+        except Exception as e:
+            logger.debug(f"updater: уведомление о библиотеках: {e}")
+    return miss
 
 
 # ─── Подготовка версии в отдельной папке ────────────────────────────────────

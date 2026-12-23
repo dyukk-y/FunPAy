@@ -268,6 +268,7 @@ async def start_after_telegram(bot) -> None:
     try:
         from utils import updater
         updater.start()   # наблюдение 10 минут после обновления и автоустановка релизов
+        app_tasks.append(asyncio.create_task(updater.check_installed()))   # обновили без пересборки?
     except Exception as e:
         logger.warning(f"updater: {e}")
     try:

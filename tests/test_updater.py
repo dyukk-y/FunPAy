@@ -251,6 +251,36 @@ def test_missing_requirements_understands_markers_and_versions():
     assert len(miss) == 1 and miss[0].startswith("pip<1")
 
 
+def test_start_tells_owner_once_when_libraries_are_missing(tmp_path, monkeypatch):
+    """Файлы обновили без пересборки (старый /update): при запуске владелец узнаёт, чего не хватает."""
+    import modules.notifications as notif
+    from utils import updater
+    told = []
+
+    async def fake_all(text, markup=None, photo_url=None):
+        told.append(text)
+    monkeypatch.setattr(notif, "_send_to_all", fake_all)
+    (tmp_path / "requirements.txt").write_text("pip>=1\nsomething-not-installed-xyz==9.9\n", encoding="utf-8")
+    monkeypatch.setattr(updater, "PROJECT_ROOT", tmp_path)
+    miss = asyncio.run(updater.check_installed())
+    assert miss == ["something-not-installed-xyz==9.9"]
+    assert len(told) == 1 and "something-not-installed-xyz" in told[0] and "Пересоберите" in told[0]
+    (tmp_path / "requirements.txt").write_text("pip>=1\n", encoding="utf-8")
+    told.clear()
+    assert asyncio.run(updater.check_installed()) == [] and not told     # всё на месте — молчит
+
+
+def test_project_requirements_have_no_false_alarm_in_production_set():
+    """В рабочем наборе (Docker: requirements + requirements-security) проверка молчит."""
+    from utils import updater
+    for name in updater.REQ_FILES:
+        text = (Path(__file__).resolve().parent.parent / name).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line and not line.startswith("-"):
+                assert updater._requirement_cls()(line).name          # каждая строка разбирается
+
+
 @pytest.mark.parametrize("runs,expected", [
     ([], "none"),
     ([{"name": "t", "status": "in_progress", "conclusion": None}], "pending"),

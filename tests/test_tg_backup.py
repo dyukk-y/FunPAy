@@ -276,3 +276,20 @@ def test_weekly_check_uses_uploaded_file_even_if_pin_is_missing(secrets_env, mon
     secrets_env.bot.pinned = None
     n = len(secrets_env.told)
     assert asyncio.run(secrets_env.b.verify_backup()) is True and len(secrets_env.told) == n
+
+
+def test_key_without_crypto_library_keeps_backing_up_without_secrets(secrets_env, monkeypatch):
+    """Бота обновили старой командой /update без пересборки: cryptography нет, BACKUP_KEY задан.
+    Копия не пропадает — идёт без секретов, владелец один раз узнаёт, что нужна пересборка."""
+    monkeypatch.setenv("BACKUP_KEY", "my long backup passphrase")
+    monkeypatch.setattr(secrets_env.b, "_crypto", False)
+    _seed_orders()
+    assert asyncio.run(secrets_env.b.upload())
+    raw = secrets_env.bot.files["f1"]
+    assert not raw.startswith(secrets_env.b.MAGIC)                    # не зашифрована, но и не пропала
+    for secret in (SECRET, "PROXYPASS", "sk-AIKEY-SECRET", "KEY-AAAA"):
+        assert secret.encode() not in raw                             # секретов в ней нет
+    assert "ORDSECRET1" in json.dumps(secrets_env.b.decode_backup(raw)["orders"])
+    assert sum("Пересоберите" in t for t in secrets_env.told) == 1
+    asyncio.run(secrets_env.b.upload())
+    assert sum("Пересоберите" in t for t in secrets_env.told) == 1    # предупреждение — один раз

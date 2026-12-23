@@ -74,6 +74,22 @@ def backup_key() -> str:
     return (os.environ.get("BACKUP_KEY") or "").strip()
 
 
+_crypto: Optional[bool] = None
+
+
+def crypto_ok() -> bool:
+    """Установлена ли библиотека шифрования. Её нет, если файлы обновили без пересборки
+    (старая команда /update) — тогда копия идёт без секретов, а не пропадает."""
+    global _crypto
+    if _crypto is None:
+        try:
+            import cryptography.fernet  # noqa: F401
+            _crypto = True
+        except Exception:
+            _crypto = False
+    return _crypto
+
+
 def _admin_id() -> Optional[int]:
     from config.settings import config_manager
     ids = config_manager.settings.telegram.admin_ids
@@ -344,6 +360,12 @@ async def upload() -> bool:
     if bot is None or admin is None:
         return False
     key = backup_key()
+    if key and not crypto_ok():
+        logger.warning("tg_backup: BACKUP_KEY задан, но cryptography не установлена — копия без секретов")
+        await _tell_once("nocrypto", "🔐 BACKUP_KEY задан, но библиотека шифрования не установлена "
+                                     "(бота обновили без пересборки). Пока сохраняю копию без секретов. "
+                                     "Пересоберите проект в панели хостинга — копия снова станет зашифрованной.")
+        key = ""
     loop = asyncio.get_running_loop()
     archive = await loop.run_in_executor(None, build_archive, bool(key))
     if key:
