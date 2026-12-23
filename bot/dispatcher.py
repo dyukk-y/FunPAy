@@ -21,9 +21,13 @@ def setup_dispatcher(dp: Dispatcher) -> Dispatcher:
     from bot.handlers.shadow import router as shadow_router
     from bot.handlers.twofa import router as twofa_router
     from bot.handlers.work_mode import router as work_mode_router
-    from bot.middleware import (AuditMiddleware, CommandResetsStateMiddleware, ErrorMiddleware,
-                                TwoFAMiddleware)
+    from bot.middleware import (AccessMiddleware, AuditMiddleware, CommandResetsStateMiddleware,
+                                ErrorMiddleware, StrangerThrottle, TwoFAMiddleware)
 
+    # Посторонний пишет сотни сообщений — сверх 10 в минуту молча пропускаем (раньше всех остальных)
+    throttle = StrangerThrottle()
+    dp.message.outer_middleware(throttle)
+    dp.callback_query.outer_middleware(throttle)
     # Команда (/menu…) отменяет «ожидание ввода» — до фильтров состояний
     dp.message.outer_middleware(CommandResetsStateMiddleware())
     # ErrorMiddleware первая — она ловит все исключения
@@ -31,6 +35,7 @@ def setup_dispatcher(dp: Dispatcher) -> Dispatcher:
         obs.middleware(ErrorMiddleware())
         obs.middleware(AuditMiddleware())
         obs.middleware(TwoFAMiddleware())
+    dp.callback_query.middleware(AccessMiddleware())   # кнопки: посторонним — ничего, деньги/секреты — только владельцу
 
     dp.include_router(setup_router)
     dp.include_router(twofa_router)        # /login, /2fa_setup и т.д. — до auth

@@ -106,6 +106,11 @@ def _atomic_write(path: Path, data: dict) -> None:
 
 
 def record_crash(reason: str, details: str = "") -> None:
+    try:
+        from utils.logger import redact
+        reason, details = redact(reason), redact(details)       # отчёт уходит в Telegram — без секретов
+    except Exception:
+        pass
     _atomic_write(CRASH_PATH, {"ts": time.time(), "reason": reason, "details": details[-3000:],
                                "memory": memory_line()})
 

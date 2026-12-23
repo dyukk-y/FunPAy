@@ -480,6 +480,7 @@ class AutonomySettings(BaseModel):
     silent_buyer_refund_h: int = 72       # SILENT_BUYER_REFUND_H — покупатель не прислал пост за N ч → возврат
     default_ad_hours: int = 24            # DEFAULT_AD_HOURS — срок, если в лоте не указан
     ai_provider: str = ""                 # AI_PROVIDER — пусто: из settings.ai
+    ai_daily_limit: int = 300             # AI_DAILY_LIMIT — запросов к ИИ в сутки (МСК), 0 — без предела
     shadow_days: int = 3                  # SHADOW_DAYS — сколько дней решения только записываются
     digest_at: str = "10:00"              # DIGEST_AT — ежедневная сводка (МСК)
     quiet_owner: bool = True              # при включённой автономии писать владельцу только в 6 случаях (раздел 6)

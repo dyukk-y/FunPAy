@@ -235,6 +235,12 @@ def build_bot_and_dispatcher(session=None):
     from config.settings import config_manager
     bot = Bot(token=config_manager.settings.telegram.token,
               default=DefaultBotProperties(parse_mode=ParseMode.HTML), session=session)
+    try:
+        from core.conflict import ConflictWatch, RetryAfterWait
+        bot.session.middleware(ConflictWatch())     # две копии бота с одним токеном → вызов владельца
+        bot.session.middleware(RetryAfterWait())    # 429 «подождите N с» → подождать и повторить
+    except Exception as e:
+        logger.debug(f"conflict watch: {e}")
     dp = Dispatcher(storage=MemoryStorage())
     setup_dispatcher(dp)
     return bot, dp
@@ -252,9 +258,27 @@ async def wait_telegram(bot):
     return await bot.get_me()   # последняя попытка: не вышло — сторож перезапустит бота
 
 
+def scrub_audit_once() -> int:
+    """Старый audit.log мог хранить пароль, golden_key и ключ ИИ открытым текстом — один раз чистим."""
+    from core.state_db import default_db
+    from utils import audit_log
+    db = default_db()
+    if db.kv_get("audit_scrubbed_v1"):
+        return 0
+    n = audit_log.scrub_existing()
+    db.kv_set("audit_scrubbed_v1", {"ts": time.time(), "lines": n})
+    if n:
+        logger.info(f"🧹 Из журнала действий убраны секреты: строк {n}")
+    return n
+
+
 async def start_after_telegram(bot) -> None:
     """Брендинг, проверка канала, резервная копия, очередь действий, наблюдение за обновлением —
     в фоне, не задерживают старт."""
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, scrub_audit_once)
+    except Exception as e:
+        logger.warning(f"audit: очистка: {e}")
     try:
         from core import actions
         from modules import ad_autopost
@@ -385,7 +409,7 @@ SELFTEST_MODULES = (
     "modules.ad_parse", "modules.ad_channel", "modules.ad_publish", "modules.ad_scheduler",
     "modules.work_mode", "modules.lot_texts", "modules.ai_assistant", "modules.auto_lift",
     "modules.online_keeper", "modules.auto_deactivation", "modules.auto_withdraw", "modules.anti_dumping",
-    "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
+    "core.conflict", "utils.keyed_locks", "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
     "core.alerts", "core.breaker", "core.digest", "core.selfcheck", "bot.handlers.alerts",
     "core.shadow", "bot.handlers.shadow",
     "plugins.manager",

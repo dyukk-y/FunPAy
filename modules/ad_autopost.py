@@ -40,13 +40,13 @@ import hashlib
 import html
 import re
 import time
-from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from config.settings import config_manager
 from core.event_bus import Event, event_bus
 from modules import ad_orders as ad
 from utils import ad_duration
+from utils.keyed_locks import KeyedLocks
 from utils.logger import logger
 
 # Этапы поста
@@ -72,7 +72,7 @@ CLEANUP_GIVE_UP_SEC = 72 * 3600   # удаление/открепление по
 # ── Слова-команды покупателя (работают только по оплаченному заказу) ─────────
 
 
-_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_locks = KeyedLocks()           # замок на заказ; свободные убираются (не копятся вечно)
 _tasks: set = set()
 
 
