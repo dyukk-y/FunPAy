@@ -327,14 +327,66 @@ class AIAssistant:
             return None
 
 
+# ─── Дневной предел запросов к ИИ ───────────────────────────────────────────
+# Страховка кошелька: ошибка в коде или наплыв «покупателей»-ботов не потратит баланс ключа. Сверх
+# предела ИИ считается недоступным (посты ждут проверки, вопросы — владельцу), до полуночи МСК.
+
+def _msk_day() -> str:
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=3))).strftime("%Y-%m-%d")
+
+
+def ai_calls_today() -> tuple:
+    """→ (запросов сегодня, предел; 0 — без предела)."""
+    from core.state_db import default_db
+    d = default_db().kv_get("ai_calls") or {}
+    n = int(d.get("n", 0)) if d.get("day") == _msk_day() else 0
+    return n, int(config_manager.settings.autonomy.ai_daily_limit or 0)
+
+
+def _budget_take() -> bool:
+    """Списать один запрос. False — предел на сегодня исчерпан."""
+    from core.state_db import default_db
+    try:
+        n, limit = ai_calls_today()
+        if limit and n >= limit:
+            return False
+        default_db().kv_set("ai_calls", {"day": _msk_day(), "n": n + 1})
+    except Exception as e:                 # учёт не должен ломать работу
+        logger.debug(f"ИИ: учёт запросов: {e}")
+    return True
+
+
+async def _warn_budget() -> None:
+    from core.state_db import default_db
+    day = _msk_day()
+    db = default_db()
+    if db.kv_get("ai_limit_warned") == day:
+        return
+    db.kv_set("ai_limit_warned", day)
+    _n, limit = ai_calls_today()
+    logger.warning(f"ИИ: дневной предел {limit} запросов исчерпан")
+    try:
+        from core import alerts
+        await alerts.inform(f"🧠 Дневной предел запросов к ИИ ({limit}) исчерпан. До полуночи МСК посты ждут "
+                            "проверки, а вопросы покупателей — ваши. Поднять предел: переменная AI_DAILY_LIMIT.",
+                            kind="ai")
+    except Exception as e:
+        logger.debug(f"ИИ: предупреждение о пределе: {e}")
+
+
 def _ai_guard(fn):
-    """Предохранитель ИИ (раздел 4.8): ошибки подряд — пауза, вызовы в паузе сразу «недоступен»."""
+    """Предохранитель ИИ (раздел 4.8): ошибки подряд — пауза, вызовы в паузе сразу «недоступен»;
+    сверх дневного предела запросов — тоже «недоступен» (без счёта как ошибка)."""
     import functools
 
     @functools.wraps(fn)
     async def wrapper(api_key: str, model: str, system: str, user: str) -> Optional[str]:
         from core import breaker
         if not breaker.allow(breaker.AI):
+            return None
+        if not _budget_take():
+            await _warn_budget()
             return None
         res = await fn(api_key, model, system, user)
         if res is None:

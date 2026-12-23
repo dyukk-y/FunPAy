@@ -178,6 +178,15 @@ def system_state() -> List[str]:
     except Exception:
         pass
     try:
+        from config.settings import config_manager
+        if config_manager.settings.ai.api_key:
+            from modules.ai_assistant import ai_calls_today
+            n, limit = ai_calls_today()
+            lines.append(f"ИИ: запросов сегодня {n}" + (f" из {limit}" if limit else "")
+                         + (" — предел исчерпан" if limit and n >= limit else ""))
+    except Exception:
+        pass
+    try:
         from core import breaker
         opened = [n for n, s in breaker.states().items() if s["opened_total"]]
         if opened:

@@ -199,6 +199,7 @@ def apply_env_overrides(logger=None) -> bool:
                              ("REFUND_MAX_DAY_RUB", "refund_max_day_rub", int),
                              ("SILENT_BUYER_REFUND_H", "silent_buyer_refund_h", int),
                              ("DEFAULT_AD_HOURS", "default_ad_hours", int), ("AI_PROVIDER", "ai_provider", str),
+                             ("AI_DAILY_LIMIT", "ai_daily_limit", int),
                              ("SHADOW_DAYS", "shadow_days", int), ("DIGEST_AT", "digest_at", str)):
         raw = _env(var)
         if not fresh(var, raw):
