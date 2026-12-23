@@ -177,8 +177,11 @@ class SafeText(BaseRequestMiddleware):
             return await make_request(bot, method)
         except TelegramBadRequest as e:
             err = str(e).lower()
-            if not ("can't parse entities" in err or "too long" in err or "message_too_long" in err):
+            parse = "can't parse entities" in err
+            if not (parse or "too long" in err or "message_too_long" in err):
                 raise
+            if not parse and "caption" in err:
+                raise          # длинная подпись: у вызывающего есть путь лучше — весь текст отдельным сообщением
             fixed = _plain_copy(method)
             if fixed is None:
                 raise

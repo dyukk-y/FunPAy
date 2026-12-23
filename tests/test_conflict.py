@@ -190,10 +190,16 @@ def test_too_long_message_and_caption_are_cut():
     assert sent[-1].text == "я" * 3000                      # без разметки влезло целиком
     asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=1, text="я" * 5000)))
     assert len(sent[-1].text) == 4096 and sent[-1].text.endswith("…")
+    from aiogram.exceptions import TelegramBadRequest
     make_request, sent = _bad_request(
         lambda m: "Bad Request: message caption is too long" if len(m.caption) > 1024 else "")
-    asyncio.run(SafeText()(make_request, None, SendPhoto(chat_id=1, photo="x", caption="п" * 2000)))
-    assert len(sent[-1].caption) == 1024
+    with pytest.raises(TelegramBadRequest):     # подпись не режем: уведомления пришлют весь текст сообщением
+        asyncio.run(SafeText()(make_request, None, SendPhoto(chat_id=1, photo="x", caption="п" * 2000)))
+    assert len(sent) == 1
+    make_request, sent = _bad_request(
+        lambda m: "Bad Request: can't parse entities" if m.parse_mode is not None else "")
+    asyncio.run(SafeText()(make_request, None, SendPhoto(chat_id=1, photo="x", caption="<b>цена</b> <5 мин>")))
+    assert sent[-1].caption == "цена <5 мин>" and sent[-1].parse_mode is None
 
 
 def test_alert_is_cut_before_sending_and_other_errors_pass_through():
