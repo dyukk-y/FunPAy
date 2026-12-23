@@ -221,3 +221,18 @@ def test_audit_command_escapes_html(tg, audit_file):
     out = " ".join(s.texts())
     assert "&lt;b&gt;не тег&lt;/b&gt;" in out and not tg.errors
 
+
+
+def test_export_settings_has_no_secrets_by_default(tg, monkeypatch):
+    from config.settings import config_manager
+    st = config_manager.settings
+    gk = "abcdef0123456789abcdef0123456789"
+    monkeypatch.setattr(st.funpay, "golden_key", gk)
+    monkeypatch.setattr(st.ai, "api_key", "sk-EXPORT-SECRET-1")
+    tg.errors.clear()
+    s = tg.text("/export_settings")
+    docs = [m for m in s.calls if type(m).__name__ == "SendDocument"]
+    assert docs and not tg.errors
+    body = docs[0].document.data.decode("utf-8")
+    assert gk not in body and "sk-EXPORT-SECRET" not in body and '"funpay"' in body
+    assert "без секретов" in docs[0].caption

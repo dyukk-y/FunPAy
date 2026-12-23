@@ -176,23 +176,37 @@ async def cmd_audit(msg: types.Message) -> None:
 
 @router.message(Command("export_settings"))
 async def cmd_export(msg: types.Message) -> None:
+    """Настройки файлом. По умолчанию — без секретов: файл остаётся в истории чата Telegram навсегда.
+    /export_settings full — полный config.json (golden_key, ключи, реквизиты открытым текстом)."""
     if not is_admin(msg.from_user.id):
         await msg.answer("⛔ Только для админов.")
         return
 
-    from pathlib import Path
-    from aiogram.types import FSInputFile
+    import json as _json
+    from aiogram.types import BufferedInputFile, FSInputFile
 
-    cfg_path = Path("data/config.json")
-    if not cfg_path.exists():
+    full = (msg.text or "").split()[1:2] == ["full"]
+    cfg_path = config_manager.path
+    if full and not cfg_path.exists():
         await msg.answer("❌ Конфиг не найден.")
         return
 
-    audit(msg.from_user.id, "CONFIG_EXPORT")
+    audit(msg.from_user.id, "CONFIG_EXPORT", data="full" if full else "no_secrets")
     try:
+        if full:
+            await msg.answer_document(
+                FSInputFile(cfg_path),
+                caption="📦 Полные настройки.\n\n⚠️ В файле golden_key, ключ ИИ, прокси и реквизиты открытым текстом. "
+                        "Сохраните его и удалите это сообщение из чата.",
+            )
+            return
+        from utils.tg_backup import _config_for_backup
+        data = _json.dumps(_config_for_backup(with_secrets=False), ensure_ascii=False, indent=2).encode("utf-8")
         await msg.answer_document(
-            FSInputFile(cfg_path),
-            caption="📦 Бэкап конфигурации.\n\n⚠️ Файл содержит golden_key и API-ключи — храните в безопасном месте.",
+            BufferedInputFile(data, filename="config_no_secrets.json"),
+            caption="📦 Настройки без секретов (golden_key, ключи, прокси, пароли и реквизиты убраны).\n"
+                    "Полный файл — /export_settings full. Полная копия с секретами и так хранится зашифрованной "
+                    "в закреплённой резервной копии (с BACKUP_KEY).",
         )
     except Exception as e:
         await msg.answer(f"❌ Не удалось отправить файл: {e}")
