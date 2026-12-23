@@ -21,6 +21,52 @@ from utils.logger import logger
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Поток сообщений от посторонних
+# ──────────────────────────────────────────────────────────────────────────────
+
+STRANGER_PER_MIN = 10        # посторонний (не владелец и не менеджер): столько сообщений/нажатий в минуту
+STRANGER_TRACK_MAX = 1000    # столько посторонних помним, дальше старые забываются
+
+
+class StrangerThrottle(BaseMiddleware):
+    """Бот отвечает каждому сообщению постороннего («введите пароль»). Спамер мог упереть бота в лимит
+    Telegram, и тогда задерживались бы уведомления владельцу. Сверх STRANGER_PER_MIN в минуту сообщения
+    постороннего молча пропускаются; владелец и менеджеры не ограничены."""
+
+    def __init__(self) -> None:
+        self._seen: Dict[int, list] = {}
+
+    def allow(self, uid: int, now: float) -> bool:
+        from bot.handlers.auth import is_authorized
+        if is_authorized(uid):
+            return True
+        hits = [t for t in self._seen.get(uid, ()) if now - t < 60]
+        if len(hits) >= STRANGER_PER_MIN:
+            if len(hits) == STRANGER_PER_MIN:
+                hits.append(now)             # отметка «уже записали в журнал», чтобы не писать на каждое
+                audit(uid, "FLOOD_IGNORED", data=f"больше {STRANGER_PER_MIN} в минуту")
+            self._seen[uid] = hits
+            return False
+        hits.append(now)
+        self._seen.pop(uid, None)
+        self._seen[uid] = hits               # в конец: самые давние посторонние — в начале словаря
+        while len(self._seen) > STRANGER_TRACK_MAX:
+            self._seen.pop(next(iter(self._seen)))
+        return True
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        user = getattr(event, "from_user", None)
+        if user is not None and not self.allow(user.id, time.time()):
+            return None
+        return await handler(event, data)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Audit middleware
 # ──────────────────────────────────────────────────────────────────────────────
 

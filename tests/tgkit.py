@@ -80,8 +80,14 @@ def tg_env():
         errors.append(f"{context}: {e!r}")
     er.report_error = fake_report
 
+    from bot.middleware import StrangerThrottle
+    throttle = next(m for m in dp.message.outer_middleware._middlewares if isinstance(m, StrangerThrottle))
+    flags = {"throttle": False}              # по умолчанию тесты не упираются в «10 сообщений в минуту»
+
     def send(update: dict):
         n[0] += 1
+        if not flags["throttle"]:
+            throttle._seen.clear()
         session.calls.clear()
         loop.run_until_complete(dp.feed_update(bot, Update.model_validate({"update_id": n[0], **update},
                                                                             context={"bot": bot})))
@@ -105,9 +111,11 @@ def tg_env():
         pass
     t = T()
     t.text, t.click, t.errors, t.dp, t.bot, t.loop = text, click, errors, dp, bot, loop
+    t.throttle, t.flags = throttle, flags
     try:
         yield t
     finally:
+        throttle._seen.clear()
         er.report_error = orig_report
         s.admin_ids[:] = saved[0]
         config_manager.save = saved[1]

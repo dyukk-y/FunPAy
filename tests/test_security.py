@@ -236,3 +236,24 @@ def test_export_settings_has_no_secrets_by_default(tg, monkeypatch):
     body = docs[0].document.data.decode("utf-8")
     assert gk not in body and "sk-EXPORT-SECRET" not in body and '"funpay"' in body
     assert "без секретов" in docs[0].caption
+
+
+def test_stranger_flood_is_ignored_owner_is_not(tg, audit_file):
+    tg.flags["throttle"] = True
+    try:
+        replies = [len(tg.text(f"спам {i}", uid=STRANGER).calls) for i in range(25)]
+        assert all(replies[:10]) and not any(replies[11:])          # 10 в минуту — дальше тишина
+        log = audit_file.read_text(encoding="utf-8").splitlines()
+        assert sum(1 for line in log if "FLOOD_IGNORED" in line) == 1
+        assert all(len(tg.text("/menu").calls) for _ in range(25))   # владелец не ограничен
+    finally:
+        tg.flags["throttle"] = False
+
+
+def test_stranger_throttle_memory_is_bounded():
+    from bot import middleware as mw
+    t = mw.StrangerThrottle()
+    for uid in range(10_000, 10_000 + mw.STRANGER_TRACK_MAX * 3):
+        t.allow(uid, 1000.0)
+    assert len(t._seen) == mw.STRANGER_TRACK_MAX
+    assert t.allow(10_000, 1000.0)                                    # забытый — снова может писать
