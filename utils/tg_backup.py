@@ -517,7 +517,8 @@ def _restore_delivery_files(files: dict) -> int:
             continue                                   # локальный файл свежее — не трогаем
         try:
             d.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
+            from utils.atomic import write_text
+            write_text(target, text)
             n += 1
         except OSError as e:
             logger.warning(f"tg_backup: файл автовыдачи {name}: {e}")

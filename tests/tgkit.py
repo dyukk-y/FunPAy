@@ -93,9 +93,10 @@ def tg_env():
                                                                             context={"bot": bot})))
         return session
 
-    def text(t: str, uid: int = ADMIN):
+    def text(t: str, uid: int = ADMIN, chat: dict = None, first_name: str = "U"):
         msg = {"message_id": 100 + n[0], "date": int(time.time()), "text": t,
-               "chat": {"id": uid, "type": "private"}, "from": {"id": uid, "is_bot": False, "first_name": "U"}}
+               "chat": chat or {"id": uid, "type": "private"},
+               "from": {"id": uid, "is_bot": False, "first_name": first_name}}
         if t.startswith("/"):
             msg["entities"] = [{"type": "bot_command", "offset": 0, "length": len(t.split()[0])}]
         return send({"message": msg})

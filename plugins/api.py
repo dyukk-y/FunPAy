@@ -62,10 +62,8 @@ class PluginStorage:
 
     def _save(self) -> None:
         try:
-            self._path.write_text(
-                json.dumps(self._cache, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            from utils.atomic import write_json
+            write_json(self._path, self._cache, indent=2, ensure_ascii=False)
         except Exception as e:
             logger.warning(f"PluginStorage[{self._plugin_id}] save failed: {e}")
 

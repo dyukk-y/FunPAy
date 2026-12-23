@@ -144,3 +144,43 @@ def test_delayed_review_survives_restart_and_does_not_block(q):
     q.clock["t"] += 601
     q.run(q.a.process_due())
     assert [t for _, t in q.acc.sent] == ["сообщение по другому заказу", "Оставьте отзыв"]
+
+
+def test_cleanup_keeps_journals_bounded(q):
+    """Журналы событий и решений старше 90 дней удаляются вместе со старыми выполненными действиями;
+    свежие записи и невыполненные действия остаются."""
+    db = q.a._db()
+    t = q.clock["t"]
+    old, fresh = t - 60 * 86400, t - 50 * 86400          # после сдвига на 31 день: 91 и 81 день
+    db.write([("INSERT INTO events (ts, order_id, kind, data) VALUES (?,?,?,?)", (old, "OLD", "new_order", "{}")),
+              ("INSERT INTO events (ts, order_id, kind, data) VALUES (?,?,?,?)", (fresh, "NEW", "new_order", "{}")),
+              ("INSERT INTO decisions (ts, order_id, kind, mode, detail) VALUES (?,?,?,?,?)",
+               (old, "OLD", "refund", "auto", "")),
+              ("INSERT INTO decisions (ts, order_id, kind, mode, detail) VALUES (?,?,?,?,?)",
+               (fresh, "NEW", "refund", "auto", ""))])
+    send(q, "привет", key="k-done")
+    q.clock["t"] += 31 * 86400
+    q.a.cleanup()
+    assert [r[0] for r in db.query("SELECT order_id FROM events WHERE order_id IN ('OLD','NEW')")] == ["NEW"]
+    assert [r[0] for r in db.query("SELECT order_id FROM decisions WHERE order_id IN ('OLD','NEW')")] == ["NEW"]
+    assert not db.query("SELECT 1 FROM actions WHERE key='k-done'")
+
+
+def test_cleanup_runs_soon_after_start(q, monkeypatch):
+    calls = []
+    monkeypatch.setattr(q.a, "cleanup", lambda *a, **k: calls.append(1))
+    monkeypatch.setattr(q.a, "WORKER_SEC", 0)
+
+    async def nothing():
+        return None
+    monkeypatch.setattr(q.a, "process_due", nothing)
+
+    async def run():
+        t = asyncio.create_task(q.a._loop())
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if calls:
+                break
+        t.cancel()
+    q.run(run())
+    assert calls                                    # не ждём 1000 циклов (5,5 ч) — частые перезапуски не мешают

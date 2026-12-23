@@ -25,6 +25,7 @@ from config.settings import config_manager
 from core.event_bus import event_bus
 from core.funpay_client import funpay_client
 from utils.audit_log import audit
+from utils.atomic import write_json
 from utils.logger import logger
 
 STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "auto_withdraw.json"
@@ -41,7 +42,7 @@ def _load_state() -> dict:
 
 
 def _save_state(data: dict) -> None:
-    STATE_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json(STATE_PATH, data, indent=2)
 
 
 def _last_withdraw_dt() -> Optional[datetime]:

@@ -53,13 +53,11 @@ PENDING_KEEP_SEC = 7 * 24 * 3600   # вопрос без ответа недел
 def _save_pending(data: dict) -> None:
     """Через временный файл: сбой посреди записи не обнуляет список висящих чатов. Записи старше недели
     (ИИ сдался, а продавец так и не ответил) выбрасываются — файл не растёт месяцами."""
-    import os
+    from utils.atomic import write_json
     cutoff = time.time() - PENDING_KEEP_SEC
     for k in [k for k, v in data.items() if float((v or {}).get("ts", 0) or 0) < cutoff]:
         data.pop(k, None)
-    tmp = PENDING_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp, PENDING_PATH)
+    write_json(PENDING_PATH, data)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

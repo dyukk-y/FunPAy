@@ -41,7 +41,8 @@ def is_admin(user_id: int) -> bool:
 @router.message(Command("start"))
 async def cmd_start(msg: types.Message, state: FSMContext) -> None:
     user_id = msg.from_user.id
-    name = msg.from_user.first_name or "пользователь"
+    import html as _html
+    name = _html.escape(msg.from_user.first_name or "пользователь")
 
     if is_authorized(user_id):
         # Уже авторизован — короткое приветствие + подсказка про /menu

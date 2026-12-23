@@ -110,7 +110,8 @@ def test_bot_session_has_watch(monkeypatch):
     bot, _dp = app.build_bot_and_dispatcher()
     from core.conflict import RetryAfterWait
     kinds = {type(m) for m in bot.session.middleware._middlewares}
-    assert ConflictWatch in kinds and RetryAfterWait in kinds
+    from core.conflict import SafeText
+    assert ConflictWatch in kinds and RetryAfterWait in kinds and SafeText in kinds
 
 
 def _flood(monkeypatch, waits):
@@ -154,3 +155,74 @@ def test_flood_limit_gives_up_on_long_wait_or_many_times(monkeypatch):
     mw, make_request, slept, sent = _flood(monkeypatch, [1])
     with pytest.raises(TelegramRetryAfter):                # опрос не трогаем — у aiogram свой повтор
         asyncio.run(mw(make_request, None, GetUpdates()))
+
+
+def _bad_request(match):
+    """make_request: отвечает 400 (как Telegram), пока условие match(method) истинно."""
+    from aiogram.exceptions import TelegramBadRequest
+    sent = []
+
+    async def make_request(bot, method):
+        sent.append(method)
+        err = match(method)
+        if err:
+            raise TelegramBadRequest(method=method, message=err)
+        return "ok"
+    return make_request, sent
+
+
+def test_html_error_falls_back_to_plain_text():
+    from aiogram.methods import SendMessage
+    from core.conflict import SafeText
+    text = "❌ <b>Ошибка</b>: NewConnectionError('<urllib3.connection.HTTPSConnection object at 0x7f>') &amp; ещё"
+    make_request, sent = _bad_request(
+        lambda m: "Bad Request: can't parse entities: unsupported start tag" if m.parse_mode is not None else "")
+    assert asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=1, text=text))) == "ok"
+    assert len(sent) == 2 and sent[1].parse_mode is None
+    assert sent[1].text == "❌ Ошибка: NewConnectionError('<urllib3.connection.HTTPSConnection object at 0x7f>') & ещё"
+
+
+def test_too_long_message_and_caption_are_cut():
+    from aiogram.methods import SendMessage, SendPhoto
+    from core.conflict import SafeText
+    make_request, sent = _bad_request(lambda m: "Bad Request: message is too long" if len(m.text) > 4096 else "")
+    asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=1, text="<b>я</b>" * 3000)))
+    assert sent[-1].text == "я" * 3000                      # без разметки влезло целиком
+    asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=1, text="я" * 5000)))
+    assert len(sent[-1].text) == 4096 and sent[-1].text.endswith("…")
+    from aiogram.exceptions import TelegramBadRequest
+    make_request, sent = _bad_request(
+        lambda m: "Bad Request: message caption is too long" if len(m.caption) > 1024 else "")
+    with pytest.raises(TelegramBadRequest):     # подпись не режем: уведомления пришлют весь текст сообщением
+        asyncio.run(SafeText()(make_request, None, SendPhoto(chat_id=1, photo="x", caption="п" * 2000)))
+    assert len(sent) == 1
+    make_request, sent = _bad_request(
+        lambda m: "Bad Request: can't parse entities" if m.parse_mode is not None else "")
+    asyncio.run(SafeText()(make_request, None, SendPhoto(chat_id=1, photo="x", caption="<b>цена</b> <5 мин>")))
+    assert sent[-1].caption == "цена <5 мин>" and sent[-1].parse_mode is None
+
+
+def test_alert_is_cut_before_sending_and_other_errors_pass_through():
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import AnswerCallbackQuery, SendMessage
+    from core.conflict import SafeText
+    make_request, sent = _bad_request(lambda m: "")
+    asyncio.run(SafeText()(make_request, None, AnswerCallbackQuery(callback_query_id="1", text="о" * 500,
+                                                                     show_alert=True)))
+    assert len(sent[0].text) == 200
+    make_request, sent = _bad_request(lambda m: "Bad Request: chat not found")
+    with pytest.raises(TelegramBadRequest):                 # чужие ошибки не маскируем и не повторяем
+        asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=1, text="x")))
+    assert len(sent) == 1
+
+
+def test_channel_posts_are_never_cut_or_stripped():
+    """Пост покупателя в канале: при отказе Telegram — ошибка вызывающему, а не урезанный пост без ссылок."""
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendMessage
+    from core.conflict import SafeText
+    make_request, sent = _bad_request(lambda m: "Bad Request: message is too long")
+    for ch in (-1001234567890, "@my_channel"):
+        with pytest.raises(TelegramBadRequest):
+            asyncio.run(SafeText()(make_request, None, SendMessage(chat_id=ch, text="<a href='x'>реклама</a>" * 900)))
+    assert len(sent) == 2                                   # по одной попытке, без «упрощённого» повтора
