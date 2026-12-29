@@ -354,7 +354,8 @@ def test_digest_counts_and_share_without_human():
     assert d["orders"] == 10 and d["revenue"] == 5000 and d["refunds"] == 1
     assert d["with_human"] == 1 and abs(d["no_human_share"] - 0.9) < 1e-9
     text = digest.render(d)
-    assert "Заказов: <b>10</b> на 5 000 ₽" in text and "Без вашего участия: <b>90%</b>" in text
+    assert "Заказов: <b>10</b> на <b>5 000 ₽</b>" in text and "Без вашего участия: <b>90%</b>" in text
+    assert "▰▰▰▰▰▰▰▰▰▱" in text and "<blockquote" in text                     # полоска и сворачиваемые списки
     assert "Вопросы без ответа" in text and "А скидка есть?" in text
     assert "Теневой режим: решений записано 1" in text and "⚙️ Система" in text
 

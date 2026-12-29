@@ -248,24 +248,32 @@ def _money(x: float) -> str:
 
 
 def render(d: Dict) -> str:
+    """Сводка: цифры сверху, списки — сворачиваемыми цитатами (в Telegram раскрываются по нажатию)."""
+    from utils import rich
     since = datetime.fromtimestamp(d["since"], MSK)
     until = datetime.fromtimestamp(d["until"], MSK)
-    period = (f"{since:%d.%m %H:%M} — {until:%d.%m %H:%M}" if d["until"] - d["since"] > 26 * 3600
-              else f"за сутки до {until:%d.%m %H:%M}")
-    out = [f"📰 <b>Сводка {period} (МСК)</b>", ""]
-    out.append(f"🛒 Заказов: <b>{d['orders']}</b> на {_money(d['revenue'])}")
+    period = (f"{since:%d.%m %H:%M} — {until:%d.%m %H:%M} МСК" if d["until"] - d["since"] > 26 * 3600
+              else f"за сутки до {until:%d.%m %H:%M} МСК")
+    out = [f"📰 <b>Сводка</b> · {period}", ""]
+    out.append(f"🛒 Заказов: <b>{d['orders']}</b> на <b>{_money(d['revenue'])}</b>")
     if d["closed"]:
         out.append(f"✅ Закрыто покупателями: {d['closed']} на {_money(d['closed_rub'])}")
     out.append(f"↩️ Возвратов: {d['refunds']}" + (f" на {_money(d['refunds_rub'])}" if d["refunds"] else ""))
     if d["no_human_share"] is not None:
         share = round(d["no_human_share"] * 100)
-        out.append(f"🤖 Без вашего участия: <b>{share}%</b>" + (f" (с вами — {d['with_human']})" if d["with_human"] else ""))
+        out.append(f"🤖 Без вашего участия: <b>{share}%</b> {rich.bar(d['no_human_share'])}"
+                   + (f" (с вами — {d['with_human']})" if d["with_human"] else ""))
     if d["rejected"]:
         out.append(f"🚫 Отклонённых постов: {len(d['rejected'])}")
     if d["alerts"]:
         out.append(f"🔔 Вызовов вас: {len(d['alerts'])}")
     if d["shadow"]:
         out.append(f"👁 Теневой режим: решений записано {len(d['shadow'])} (без исполнения)")
+
+    def section(title: str, items: List[str]) -> None:
+        body = rich.lines([html.escape(x[:200]) for x in items], limit=MAX_LINES)
+        out.extend(["", f"<b>{title}</b> · {len(items)}", rich.quote_html(body, expandable=len(items) > 2)])
+
     shown = set()
     for key, title in NOTE_TITLES.items():
         items = d["notes"].get(key)
@@ -273,29 +281,23 @@ def render(d: Dict) -> str:
             continue
         shown.add(title)
         items = items + [x for k2, t2 in NOTE_TITLES.items() if t2 == title and k2 != key for x in d["notes"].get(k2, [])]
-        out += ["", f"<b>{title}</b> ({len(items)})"]
-        out += [f"• {html.escape(x[:200])}" for x in items[:MAX_LINES]]
-        if len(items) > MAX_LINES:
-            out.append(f"… и ещё {len(items) - MAX_LINES}")
+        section(title, items)
     rest = [k for k in d["notes"] if k not in NOTE_TITLES]
     if rest:
-        items = [x for k in rest for x in d["notes"][k]]
-        out += ["", f"<b>ℹ️ Прочее</b> ({len(items)})"]
-        out += [f"• {html.escape(x[:200])}" for x in items[:MAX_LINES]]
-        if len(items) > MAX_LINES:
-            out.append(f"… и ещё {len(items) - MAX_LINES}")
+        section("ℹ️ Прочее", [x for k in rest for x in d["notes"][k]])
     sys_lines = system_state()
     if sys_lines:
-        out += ["", "<b>⚙️ Система</b>"] + [f"• {html.escape(x)}" for x in sys_lines]
+        warn = any(("⚠️" in x or "❗" in x) for x in sys_lines)
+        out += ["", "<b>⚙️ Система</b>" + (" · ⚠️ есть замечания" if warn else " · всё в порядке"),
+                rich.quote_html(rich.lines([html.escape(x) for x in sys_lines]), expandable=not warn)]
     try:
         from core import shadow
         sl = shadow.status_line(d["until"])
         if sl:
-            out += ["", html.escape(sl)]
+            out += ["", rich.i(sl)]
     except Exception:
         pass
-    text = "\n".join(out)
-    return text if len(text) <= 4000 else text[:3990] + "\n…"
+    return rich.fit("\n".join(out), 4000)
 
 
 # ─── Расписание ─────────────────────────────────────────────────────────────

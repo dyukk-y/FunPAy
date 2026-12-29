@@ -1463,13 +1463,26 @@ async def ntf_t(c: types.CallbackQuery) -> None:
 
 @router.callback_query(F.data == "sys:notifs_style")
 async def sys_notifs_style(c: types.CallbackQuery) -> None:
-    await c.message.edit_text("💬 <b>Вид уведомлений</b>", reply_markup=kb.kb_notification_style(s()))
+    await c.message.edit_text(
+        "💬 <b>Вид уведомлений</b>\n"
+        "├ 🛒 продажа — одной карточкой: лот, сумма, покупатель, баланс\n"
+        "├ 💬 сообщения покупателей — цитатой, длинные сворачиваются\n"
+        "├ ⭐ отзыв — звёзды и текст, 📦 выданный товар — скрыт до нажатия\n"
+        "└ 🎉 эффекты — анимация при продаже и отзыве 5★",
+        reply_markup=kb.kb_notification_style(s()))
     await c.answer()
+
+
+_STYLE_TOGGLES = ("use_emoji", "show_buyer_link", "show_lot_link", "show_balance_after_order", "compact_mode",
+                  "show_own_messages", "short_paid_messages", "effects")
 
 
 @router.callback_query(F.data.startswith("nst:t:"))
 async def nst_t(c: types.CallbackQuery) -> None:
     field = c.data.removeprefix("nst:t:")
+    if field not in _STYLE_TOGGLES:              # только переключатели (не muted_chats и прочее)
+        await c.answer("Кнопка устарела", show_alert=True)
+        return
     setattr(s().notification_style, field, not getattr(s().notification_style, field))
     config_manager.save()
     await sys_notifs_style(c)

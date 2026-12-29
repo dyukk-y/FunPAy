@@ -83,6 +83,22 @@ def test_chat_role_button_only_for_owner(tg, manager):
     assert any("устарела" in a for a in _answers(s))
 
 
+def test_style_toggle_accepts_only_known_switches(tg):
+    """«Вид уведомлений»: кнопкой с подменённым именем поля нельзя перезаписать настройку (список заглушённых чатов)."""
+    from config.settings import config_manager
+    ns = config_manager.settings.notification_style
+    ns.muted_chats["777"] = 9e12
+    s = tg.click("nst:t:muted_chats")
+    assert any("устарела" in a for a in _answers(s)) and ns.muted_chats.get("777") == 9e12
+    ns.muted_chats.pop("777", None)
+    was = ns.effects
+    s = tg.click("nst:t:effects")
+    assert ns.effects is (not was)
+    assert any("Эффекты" in (getattr(m, "text", "") or "") or "Вид уведомлений" in (getattr(m, "text", "") or "")
+               for m in s.calls)
+    ns.effects = was
+
+
 def test_admin_buttons_still_work(tg):
     tg.errors.clear()
     s = tg.click("prx:show")

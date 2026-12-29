@@ -42,6 +42,8 @@ def _isolated_state(tmp_path, monkeypatch):
     breaker.reset()
     alerts._mem.clear()
     monkeypatch.setattr(breaker, "THRESHOLD", 10 ** 9)
+    import modules.notifications as notif
+    notif._sale_seen.clear()                     # «карточка продажи уже была» — у каждого теста своя
     yield
     state_db.close_all()
     # Автомат состояний: ни один сценарий не должен делать запрещённых переходов

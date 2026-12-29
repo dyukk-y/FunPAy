@@ -154,7 +154,7 @@ async def call_owner(case: str, text: str, markup=None, *, key: str = "", order_
         markup = default_markup(case, key)
     markup = with_stop_button(markup)
     from modules.notifications import _send_to_all
-    head = "🔔 <b>Нужно ваше решение</b>\n\n"
+    head = f"🔔 <b>Нужно ваше решение</b> · <i>{html.escape(CASES[case])}</i>\n\n"
     delivered = await _send_to_all(head + text, markup)
     if not delivered:
         # Telegram недоступен — не считаем, что сообщили: самопроверка (core/selfcheck.py) повторит

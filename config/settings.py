@@ -381,7 +381,8 @@ class NotificationStyleSettings(BaseModel):
     show_balance_after_order: bool = True
     compact_mode: bool = False
     show_own_messages: bool = False  # показывать свои сообщения в TG
-    short_paid_messages: bool = True  # системное «Покупатель оплатил заказ…» → только «🛒 Куплено: <лот>»
+    short_paid_messages: bool = True  # системное «Покупатель оплатил заказ…» → карточка «🛒 Новая продажа»
+    effects: bool = True              # анимация сообщения: 🎉 продажа, ❤️ отзыв 5★ (utils/rich.py)
     muted_chats: Dict[str, float] = Field(default_factory=dict)  # chat_id -> до какого времени заглушён
 
 
