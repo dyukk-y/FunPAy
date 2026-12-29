@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import datetime
 from typing import Any, Dict, Optional
 
@@ -101,10 +102,20 @@ def substitute(
     if extra:
         vars_.update(extra)
 
-    for key, value in vars_.items():
-        text = text.replace(f"${key}", value)
+    # Один проход: подставленное значение (ник, текст покупателя, отзыв) повторно НЕ разбирается —
+    # покупатель не может вписать в сообщение «$balance_rub» или другую переменную и получить её значение.
+    # Длинные имена раньше коротких: «$date_text» — это не «$date» + «_text».
+    keys = sorted(vars_, key=len, reverse=True)
+    rx = re.compile(r"\$(" + "|".join(re.escape(k) for k in keys) + r")")
+    return rx.sub(lambda m: str(vars_[m.group(1)] if vars_[m.group(1)] is not None else ""), text or "")
 
-    return text
+
+_CONTROL_RX = re.compile(r"\$(?=(?:sleep|photo)=)", re.I)
+
+
+def neutralize(text: str) -> str:
+    """Чужой текст (ответ ИИ, сообщение покупателя) → без управляющих команд $sleep= и $photo=."""
+    return _CONTROL_RX.sub("", text or "")
 
 
 def _norm_chat_id(chat_id: Any) -> Any:
@@ -139,11 +150,9 @@ async def send_with_vars(
     # игнорируем его (используется уже принятый позиционно).
     sub_kwargs.pop("chat_id", None)
 
-    text = substitute(text, chat_id=chat_id, **sub_kwargs)
-
-    # Разбиваем по $sleep=N
-    import re
-    parts = re.split(r"\$sleep=(\d+(?:\.\d+)?)", text)
+    # Управляющие команды ($sleep, $photo) берём ТОЛЬКО из вашего шаблона, а переменные подставляем
+    # уже в готовые куски: текст покупателя ($message_text, $review_text) не может их подсунуть.
+    parts = re.split(r"\$sleep=(\d+(?:\.\d+)?)", text or "")
     # parts = ["текст до", "5", "текст после", ...]
 
     success = False
@@ -163,7 +172,7 @@ async def send_with_vars(
 
         # Обрабатываем $photo=[ID] внутри chunk
         photo_ids = re.findall(r"\$photo=\[([^\]]+)\]", chunk)
-        clean_text = re.sub(r"\$photo=\[[^\]]+\]", "", chunk).strip()
+        clean_text = substitute(re.sub(r"\$photo=\[[^\]]+\]", "", chunk), chat_id=chat_id, **sub_kwargs).strip()
 
         # Отправляем текст. Форк: отправка — сетевой запрос к FunPay, поэтому
         # в отдельном потоке: раньше она шла прямо в основном цикле и при

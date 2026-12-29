@@ -72,6 +72,7 @@ def test_greeted_file_does_not_grow_forever(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from config.settings import config_manager
     import modules.auto_greeting as g
+    from core import deal_side
     st = config_manager.settings
     monkeypatch.setattr(st.auto_greeting, "enabled", True)
     monkeypatch.setattr(st.auto_greeting, "cooldown_days", 2)
@@ -82,14 +83,20 @@ def test_greeted_file_does_not_grow_forever(tmp_path, monkeypatch):
     async def fake_send(text, send, chat_id, **kw):
         sent.append(chat_id)
         return True
+
+    async def may_answer(message, client=None):
+        return True
     monkeypatch.setattr(g, "send_with_vars", fake_send)
-    monkeypatch.setattr(g.accounts_manager, "client_for", lambda chat: SimpleNamespace(send_message=None, account=None))
+    monkeypatch.setattr(deal_side, "bot_may_answer", may_answer)
+    monkeypatch.setattr(g.accounts_manager, "client_for",
+                        lambda m: SimpleNamespace(send_message=None, account=None, own_id=1))
     now = _t.time()
     g._save_greeted({str(i): now - 30 * 86400 for i in range(5000)} | {"fresh": now - 3600})
-    asyncio.run(g.handle_new_chat(SimpleNamespace(id=777, name="Buyer", last_by_bot=False)))
+    m = SimpleNamespace(id=5, chat_id=777, chat_name="Buyer", author="Buyer", author_id=2, text="Привет", by_bot=False)
+    asyncio.run(g.greet_on_message(m))
     left = g._load_greeted()
     assert sent == [777] and set(left) == {"fresh", "777"}            # месячной давности отметки выброшены
-    asyncio.run(g.handle_new_chat(SimpleNamespace(id=777, name="Buyer", last_by_bot=False)))
+    asyncio.run(g.greet_on_message(m))
     assert sent == [777]                                               # пауза 2 дня по-прежнему действует
 
 

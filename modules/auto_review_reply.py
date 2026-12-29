@@ -61,13 +61,38 @@ def ad_facts(order_id: str) -> str:
 
 @event_bus.on(Event.NEW_REVIEW)
 async def handle_review(review) -> None:
+    try:
+        await _handle_review(review)
+    except Exception as e:
+        logger.exception(f"review_reply: {e}")
+
+
+async def _handle_review(review) -> None:
     cfg = config_manager.settings.auto_review_reply
-    stars    = int(getattr(review, "stars", 0) or 0)
-    order_id = str(getattr(review, "order_id", None) or getattr(review, "id", "") or "")
-    autonomy_bad = bool(config_manager.settings.autonomy.enabled) and 1 <= stars <= 3
-    if not cfg.enabled and not autonomy_bad:
+    autonomy_on = bool(config_manager.settings.autonomy.enabled)
+    if not cfg.enabled and not autonomy_on:
         return
-    if not (1 <= stars <= 5) or not order_id:
+    # Чей отзыв: системное сообщение «Покупатель X написал отзыв к заказу #ID» → заказ с FunPay.
+    # Ваш отзыв продавцу (вы покупатель) не трогаем: ответ через send_review ПЕРЕЗАПИСАЛ бы ваш отзыв.
+    from core import deal_side
+    info = await deal_side.review_info(review)
+    if info is None:
+        return
+    order_id, stars = info.order_id, info.stars
+    if info.mine:
+        logger.info(f"🛍 Отзыв к заказу #{order_id} — это ваш отзыв продавцу (вы покупатель): бот его не трогает")
+        return
+    if not info.verified:
+        logger.warning(f"🔐 Отзыв к заказу #{order_id}: FunPay не подтвердил, что заказ ваш — без ответа")
+        return
+    if not (1 <= stars <= 5):
+        logger.info(f"review_reply: у отзыва к заказу #{order_id} нет оценки — без ответа")
+        return
+    if info.reply and not info.reply_by_bot:
+        logger.info(f"review_reply: на отзыв к заказу #{order_id} вы уже ответили сами — не перезаписываю")
+        return
+    autonomy_bad = autonomy_on and 1 <= stars <= 3
+    if not cfg.enabled and not autonomy_bad:
         return
 
     text = {1: cfg.reply_1, 2: cfg.reply_2, 3: cfg.reply_3,
@@ -78,12 +103,9 @@ async def handle_review(review) -> None:
         text = ("Спасибо за отзыв. " + (facts + " " if facts else "")
                 + "Жаль, что остались недовольны — напишите нам в чат, обязательно разберёмся.")
         from core import decisions
-        decisions.log(order_id, "digest_bad_review", f"{stars}★: {(getattr(review, 'text', '') or '')[:200]}")
+        decisions.log(order_id, "digest_bad_review", f"{stars}★: {(info.text or '')[:200]}")
     if not text:
         return
-
-    reviewer    = getattr(review, "author", "") or getattr(review, "buyer_username", "") or ""
-    review_text = getattr(review, "text", "") or ""
 
     # Отвечаем через аккаунт, на который пришёл отзыв (мультиаккаунт)
     client = accounts_manager.client_for(review)
@@ -94,17 +116,18 @@ async def handle_review(review) -> None:
     from utils.variables import substitute
     text = substitute(
         text,
-        username=reviewer,
+        username=info.buyer,
         order_id=order_id,
         stars=str(stars),
-        review_text=review_text,
+        review_text=info.text,
     )
 
     # Ограничения FunPay: 999 символов, 10 строк. Превышение → ошибка API.
     text = _truncate_review_text(text)
+    if not text.strip():
+        return
 
     # Ответ продавца на отзыв — тот же метод send_review (как в FunPay Cardinal).
-    # Раньше тут было stars=… — такого параметра нет, ответ не отправлялся никогда.
     loop = asyncio.get_running_loop()
     try:
         await loop.run_in_executor(None, client.account.send_review, order_id, text)

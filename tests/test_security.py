@@ -68,6 +68,21 @@ def test_manager_has_menu_but_not_money_or_secrets(tg, manager):
         assert any("Только для владельца" in a for a in _answers(s)), data
 
 
+def test_chat_role_button_only_for_owner(tg, manager):
+    """«Это мой покупатель / это моя покупка» решает, будет ли бот отвечать в чате, — только владелец."""
+    from core import deal_side
+    from core.funpay_client import accounts_manager
+    for uid in (MANAGER, STRANGER):
+        s = tg.click("qr:side:9002@0:s", uid=uid)
+        assert any("Только для владельца" in a for a in _answers(s)), uid
+    assert deal_side.get(accounts_manager.active(), 9002) is None
+    s = tg.click("qr:side:9002@0:p")
+    assert any("Запомнил" in a for a in _answers(s))
+    assert deal_side.side_of(accounts_manager.active(), 9002) == "purchase"
+    s = tg.click("qr:side:../x@0:s")                              # подделанная кнопка
+    assert any("устарела" in a for a in _answers(s))
+
+
 def test_admin_buttons_still_work(tg):
     tg.errors.clear()
     s = tg.click("prx:show")

@@ -116,6 +116,18 @@ CREATE TABLE IF NOT EXISTS closed_orders (
     ts       REAL NOT NULL,
     counted  INTEGER NOT NULL DEFAULT 0
 );
+-- Чей это чат: вы продаёте (sale) или вы покупаете (purchase) — core/deal_side.py
+CREATE TABLE IF NOT EXISTS chat_sides (
+    acc      INTEGER NOT NULL,
+    chat_id  TEXT NOT NULL,
+    side     TEXT NOT NULL,
+    how      TEXT NOT NULL,
+    order_id TEXT,
+    msg_id   INTEGER NOT NULL DEFAULT 0,
+    who      TEXT,
+    ts       REAL NOT NULL,
+    PRIMARY KEY (acc, chat_id)
+);
 """
 
 

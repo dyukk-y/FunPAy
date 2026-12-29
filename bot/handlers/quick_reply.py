@@ -7,6 +7,7 @@
   qr:mute:<token>    — заглушить на 1ч
   qr:unmute:<token>  — разглушить
   qr:send:<token>    — отправить шаблон как ответ
+  qr:side:<token>:s|p — это мой покупатель / это моя покупка (только админ)
 
 <token> = '<chat_id>' или '<chat_id>@<индекс аккаунта>' (мультиаккаунт):
 ответ уходит через тот аккаунт, на который пришло сообщение.
@@ -132,29 +133,38 @@ async def qr_info(c: CallbackQuery) -> None:
             # Пробуем получить историю чата через API
             chat = await asyncio.get_running_loop().run_in_executor(None, client.account.get_chat, int(chat_id))
             if chat:
-                buyer_name = getattr(chat, "name", None) or getattr(chat, "username", "?")
-                buyer_id   = getattr(chat, "id", None)
-                info_lines += [
-                    f"👤 Пользователь: <b>{html.escape(str(buyer_name))}</b>",
-                    f"🔗 <a href=\"https://funpay.com/users/{buyer_id}/\">Профиль на FunPay</a>" if buyer_id else "",
-                    f"",
-                    f"🛒 Лот: {getattr(chat, 'node_name', '?')}",
-                ]
+                # Текст с FunPay (ник, название лота) — экранируем: «<» в нём ломал сообщение целиком
+                buyer_name = getattr(chat, "name", None) or "?"
+                info_lines.append(f"👤 Собеседник: <b>{html.escape(str(buyer_name))}</b>")
+                looking = getattr(chat, "looking_text", None)
+                link = getattr(chat, "looking_link", None) or ""
+                if looking:
+                    if str(link).startswith("https://funpay.com/"):
+                        info_lines.append(f"👀 Смотрит: <a href=\"{html.escape(link, quote=True)}\">"
+                                          f"{html.escape(str(looking))[:120]}</a>")
+                    else:
+                        info_lines.append(f"👀 Смотрит: {html.escape(str(looking))[:120]}")
         except Exception as e:
             logger.debug(f"get_chat {chat_id}: {e}")
             info_lines.append("⚠️ Не удалось загрузить детали (FunPay не подключён)")
     else:
         info_lines.append("⚠️ FunPay не подключён")
 
+    side_line, flip = _side_info(client, chat_id)
     info_lines += [
         "",
-        f"🔗 <a href=\"https://funpay.com/chat/?node={chat_id}\">Открыть чат на FunPay ↗</a>",
+        side_line,
+        "",
+        f"🔗 <a href=\"https://funpay.com/chat/?node={html.escape(str(chat_id))}\">Открыть чат на FunPay ↗</a>",
     ]
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
+    rows = [[
         InlineKeyboardButton(text="🔇 Заглушить чат", callback_data=f"qr:mutemenu:{token}"),
         InlineKeyboardButton(text="❌ Закрыть",       callback_data=f"qr:cancel:{token}"),
-    ]])
+    ]]
+    if flip:
+        rows.insert(0, [InlineKeyboardButton(text=flip[0], callback_data=f"qr:side:{token}:{flip[1]}")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
 
     await c.message.answer(
         "\n".join(l for l in info_lines if l is not None),
@@ -163,6 +173,50 @@ async def qr_info(c: CallbackQuery) -> None:
         reply_markup=kb
     )
     await c.answer()
+
+
+def _side_info(client, chat_id):
+    """Строка «кто вы в этом чате» и кнопка, чтобы поправить бота. → (строка, (текст кнопки, s|p) | None)."""
+    try:
+        from core import deal_side
+        cur = deal_side.get(client, chat_id)
+    except Exception:
+        return "", None
+    if cur is None:
+        return ("🧭 Кто вы в этом чате, бот ещё не знает (считает продажей).",
+                ("🛍 Это моя покупка — боту не отвечать", "p"))
+    why = {"order": f"по заказу #{cur.order_id}" if cur.order_id else "по заказу",
+           "started": "переписку начали " + ("вы" if cur.side == "purchase" else "собеседник"),
+           "owner": "вы так отметили", "default": "по умолчанию"}.get(cur.how, cur.how)
+    if cur.side == "purchase":
+        return (f"🧭 Здесь <b>вы покупатель</b> ({html.escape(why)}) — бот продавцу не отвечает.",
+                ("💰 Нет, это мой покупатель — пусть бот отвечает", "s"))
+    return (f"🧭 Здесь <b>вы продавец</b> ({html.escape(why)}) — бот отвечает как обычно.",
+            ("🛍 Нет, это моя покупка — боту не отвечать", "p"))
+
+
+@router.callback_query(F.data.startswith("qr:side:"))
+async def qr_side(c: CallbackQuery) -> None:
+    """Поправить бота: этот чат — ваша покупка (боту молчать) или ваш покупатель (боту отвечать)."""
+    parts = c.data.split(":")
+    if len(parts) != 4 or parts[3] not in ("s", "p"):
+        await c.answer("Кнопка устарела", show_alert=True)
+        return
+    chat_id, client = _client_from_token(parts[2])
+    if not str(chat_id).isdigit():
+        await c.answer("Кнопка устарела", show_alert=True)
+        return
+    from core import deal_side
+    side = deal_side.SALE if parts[3] == "s" else deal_side.PURCHASE
+    deal_side.note(client, chat_id, side, deal_side.BY_OWNER)
+    if side == deal_side.SALE:
+        await c.answer("💰 Запомнил: это ваш покупатель — бот будет отвечать в этом чате", show_alert=True)
+    else:
+        await c.answer("🛍 Запомнил: это ваша покупка — бот в этом чате молчит", show_alert=True)
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("qr:mutemenu:"))
