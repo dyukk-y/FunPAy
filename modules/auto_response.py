@@ -61,6 +61,10 @@ async def handle_new_message(message) -> None:
         _pattern = r"(?<![а-яёa-zA-Z0-9])" + _kw + r"(?![а-яёa-zA-Z0-9])"
         if not re.search(_pattern, text_in):
             continue
+        # Чат вашей покупки (пишет продавец) — шаблоны продавца ему не шлём
+        from core import deal_side
+        if not await deal_side.bot_may_answer(message, client):
+            return
         await send_with_vars(
             response,
             client.send_message,

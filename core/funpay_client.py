@@ -706,11 +706,23 @@ class FunPayClient:
         except Exception as e:
             logger.debug(f"claim_message: {e}")
         logger.info(f"📨 Новое сообщение в чате {cid} от {author}: {text}")
+        if getattr(msg, "_palto_acc", None) is None:
+            try:
+                msg._palto_acc = self.index        # ответ — через этот же аккаунт
+            except Exception:
+                pass
 
-        # Если это отзыв (NEW_FEEDBACK) — эмитим NEW_REVIEW
+        # Чей это чат: системное сообщение о заказе говорит, продаёте вы здесь или покупаете
+        try:
+            from core import deal_side
+            await deal_side.observe(self, msg)
+        except Exception as e:
+            logger.debug(f"deal_side.observe: {e}")
+
+        # Отзыв (новый или изменённый) — NEW_REVIEW; чей он (ваш покупателю или ваш продавцу) решает обработчик
         if MessageTypes:
             mtype = getattr(msg, "type", None)
-            if mtype == MessageTypes.NEW_FEEDBACK:
+            if mtype in (MessageTypes.NEW_FEEDBACK, MessageTypes.FEEDBACK_CHANGED):
                 await event_bus.emit(Event.NEW_REVIEW, msg)
                 return
 
@@ -756,6 +768,7 @@ class FunPayClient:
                 msg.author_id = 0
                 msg.author = "FunPay"
                 msg.by_bot = False
+                msg._palto_text_only = True     # «системность» только по тексту — перед действием сверяемся с FunPay
                 try:
                     from FunPayAPI.common.enums import MessageTypes
                     msg.type = MessageTypes[message_type_name(text)]
@@ -764,6 +777,11 @@ class FunPayClient:
         except Exception:
             pass
 
+        try:
+            from core import deal_side
+            await deal_side.observe(self, msg)
+        except Exception as e:
+            logger.debug(f"deal_side.observe: {e}")
         await event_bus.emit(Event.NEW_MESSAGE, msg)
 
     def stop(self) -> None:

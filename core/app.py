@@ -410,7 +410,7 @@ SELFTEST_MODULES = (
     "modules.ad_parse", "modules.ad_channel", "modules.ad_publish", "modules.ad_scheduler",
     "modules.work_mode", "modules.lot_texts", "modules.ai_assistant", "modules.auto_lift",
     "modules.online_keeper", "modules.auto_deactivation", "modules.auto_withdraw", "modules.anti_dumping",
-    "core.conflict", "utils.keyed_locks", "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
+    "core.conflict", "core.deal_side", "utils.keyed_locks", "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
     "core.alerts", "core.breaker", "core.digest", "core.selfcheck", "bot.handlers.alerts",
     "core.shadow", "bot.handlers.shadow",
     "plugins.manager",

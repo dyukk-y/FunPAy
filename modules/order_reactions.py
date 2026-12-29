@@ -139,6 +139,19 @@ async def _unmark(kind: str, order_id: str) -> None:
             _save_paid_done(done)
 
 
+def _is_my_purchase(message, buyer: str, order_id: str, what: str) -> bool:
+    """«Покупатель <ваш ник> …» — это ВЫ купили у другого продавца: бот тут ничего не делает."""
+    try:
+        from core import deal_side
+        from core.funpay_client import accounts_manager
+        if (buyer or "").lower() in deal_side.my_names(accounts_manager.client_for(message)):
+            logger.info(f"🛍 Заказ #{order_id}: это ваша покупка (вы {what} у продавца) — бот ничего не делает")
+            return True
+    except Exception as e:
+        logger.debug(f"_is_my_purchase: {e}")
+    return False
+
+
 @event_bus.on(Event.NEW_MESSAGE)
 async def confirmed_from_system_message(message) -> None:
     """
@@ -153,6 +166,8 @@ async def confirmed_from_system_message(message) -> None:
         if not parsed:
             return
         order_id, buyer = parsed
+        if _is_my_purchase(message, buyer, order_id, "подтвердили"):
+            return
         # 🔐 Текст мог написать кто угодно — сверяем с FunPay, что заказ правда подтверждён
         from utils.order_verify import verify
         if await verify(order_id, buyer, states=("CLOSED",), acc=getattr(message, "_palto_acc", None)) is None:
@@ -185,6 +200,8 @@ async def paid_from_system_message(message) -> None:
         if not parsed:
             return
         lot, order_id, buyer = parsed
+        if _is_my_purchase(message, buyer, order_id, "оплатили"):
+            return
         # 🔐 «Без оплаты — ничего»: сверяем с FunPay, что заказ существует, мой и оплачен
         from utils.order_verify import verify
         full = await verify(order_id, buyer, acc=getattr(message, "_palto_acc", None))

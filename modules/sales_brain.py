@@ -43,6 +43,9 @@ DB_PATH = Path(__file__).resolve().parent.parent / "data" / "sales_brain.db"
 
 ROLE_BUYER, ROLE_ME, ROLE_BOT, ROLE_SYSTEM, ROLE_ORDER = "buyer", "me", "bot", "system", "order"
 STARTED_BUYER, STARTED_ME, STARTED_UNKNOWN = "buyer", "me", "unknown"
+# Чат вашей покупки (вы покупатель, пишет продавец — core/deal_side.py): на нём бот не учится
+# (там ваши ответы продавцу, а то и данные для входа) и сам в нём не отвечает
+STARTED_PURCHASE = "purchase"
 
 HISTORY_PAGE = 100  # FunPay отдаёт до 100 последних сообщений чата
 
@@ -292,6 +295,20 @@ def save_history(acc: int, chat_id, buyer: str, messages: list, own_id: Optional
     return _query("SELECT started_by FROM chats WHERE acc=? AND chat_id=?", (acc, str(chat_id)))[0]["started_by"]
 
 
+def set_chat_side(acc: int, chat_id, side: str, how: str) -> None:
+    """core/deal_side.py узнал, чей это чат. Покупка → чат исключён из обучения и автоответов."""
+    chat_id = str(chat_id)
+    if side == "purchase":
+        _exec("""INSERT INTO chats (acc, chat_id, buyer, started_by) VALUES (?,?,'',?)
+                 ON CONFLICT(acc, chat_id) DO UPDATE SET started_by=excluded.started_by""",
+              (acc, chat_id, STARTED_PURCHASE))
+    elif side == "sale" and how == "owner":
+        # Вы сами сказали «это мой покупатель» — бот снова учится и отвечает в этом чате
+        _exec("""INSERT INTO chats (acc, chat_id, buyer, started_by) VALUES (?,?,'',?)
+                 ON CONFLICT(acc, chat_id) DO UPDATE SET started_by=excluded.started_by""",
+              (acc, chat_id, STARTED_BUYER))
+
+
 def chat_started_by(acc: int, chat_id) -> Optional[str]:
     r = _query("SELECT started_by FROM chats WHERE acc=? AND chat_id=?", (acc, str(chat_id)))
     return r[0]["started_by"] if r else None
@@ -472,6 +489,7 @@ def analyze() -> Dict:
         "resp_n": len(resp), "hours": hours.most_common(3), "silent": silent,
         "clusters": clusters, "ignored_me": len(_query("SELECT 1 FROM chats WHERE started_by=?", (STARTED_ME,))),
         "unknown": len(_query("SELECT 1 FROM chats WHERE started_by=?", (STARTED_UNKNOWN,))),
+        "purchases": len(_query("SELECT 1 FROM chats WHERE started_by=?", (STARTED_PURCHASE,))),
     }
 
 
@@ -494,7 +512,8 @@ def report_html(a: Optional[Dict] = None) -> str:
         lines.append("🕐 Чаще пишут в: " + ", ".join(f"{h:02d}:00" for h, _ in a["hours"]))
     if a["silent"]:
         lines.append(f"🙈 Без ответа осталось чатов: <b>{len(a['silent'])}</b> — это потерянные продажи")
-    lines.append(f"<i>Не учтено: начатых вами — {a['ignored_me']}, неясно кто начал — {a['unknown']}.</i>")
+    lines.append(f"<i>Не учтено: начатых вами — {a['ignored_me']}, ваших покупок — {a.get('purchases', 0)}, "
+                 f"неясно кто начал — {a['unknown']}.</i>")
     top = [c for c in a["clusters"] if c.count >= 2][:8] or a["clusters"][:5]
     if top:
         lines += ["", "❓ <b>Частые вопросы и ваш типичный ответ:</b>"]
@@ -768,6 +787,7 @@ async def import_history(progress=None) -> str:
                 try:
                     hist = await loop.run_in_executor(
                         None, lambda: cl.account.get_chat_history(ch.id, interlocutor_username=ch.name))
+                    _learn_side(cl, ch.id, hist, ch.name or "")
                     started = save_history(cl.index, ch.id, ch.name or "", hist, cl.account.id)
                     stats[started] += 1
                     fails_in_row = 0
@@ -783,7 +803,8 @@ async def import_history(progress=None) -> str:
         cfg().last_import = time.strftime("%d.%m.%Y %H:%M")
         config_manager.save()
         res = (f"✅ Изучено чатов: покупатель писал первым — <b>{stats[STARTED_BUYER]}</b>, "
-               f"начали вы — {stats[STARTED_ME]} (не учитываются), неясно — {stats[STARTED_UNKNOWN]}.\n"
+               f"начали вы — {stats[STARTED_ME]} (не учитываются), ваши покупки — {stats[STARTED_PURCHASE]} "
+               f"(не учитываются), неясно — {stats[STARTED_UNKNOWN]}.\n"
                f"📚 База ответов: +{added} новых, обновлено {updated}.")
         if stats["errors"]:
             res += f"\n⚠️ Не прочитано чатов: {stats['errors']}" + (" (остановился: много ошибок подряд)" if stats["aborted"] else "")
@@ -813,19 +834,27 @@ def _new_pid() -> str:
     return f"{int(now * 1000) % 10 ** 10:x}{random.randint(0, 255):02x}"
 
 
+def _learn_side(client, chat_id, hist, name: str) -> None:
+    try:
+        from core import deal_side
+        deal_side.learn_history(client, chat_id, hist, name)
+    except Exception as e:
+        logger.debug(f"sales_brain → deal_side: {e}")
+
+
 async def _ensure_chat_known(client, msg) -> Optional[str]:
     acc, chat_id = client.index, getattr(msg, "chat_id", None)
     started = chat_started_by(acc, chat_id)
     if started is not None:
         return started
-    loop = asyncio.get_running_loop()
     async with _history_sem:
         started = chat_started_by(acc, chat_id)
         if started is not None:
             return started
         try:
-            hist = await loop.run_in_executor(
-                None, lambda: client.account.get_chat_history(chat_id, interlocutor_username=getattr(msg, "chat_name", None)))
+            from core import deal_side   # одна и та же история нужна и ему — читаем с FunPay один раз
+            hist = await deal_side.fetch_history(client, chat_id, getattr(msg, "chat_name", None))
+            _learn_side(client, chat_id, hist, getattr(msg, "chat_name", "") or "")
         except Exception as e:
             logger.debug(f"sales_brain: история нового чата {chat_id}: {e}")
             hist = [msg]  # видим только это сообщение
@@ -870,6 +899,9 @@ async def _on_new_message(message) -> None:
     role, _ = save_live(client.index, message, client.own_id)
     if role != ROLE_BUYER or started != STARTED_BUYER or c.mode == "off":
         return
+    from core import deal_side
+    if deal_side.is_purchase(message, client):
+        return                      # пишет продавец, у которого покупаете вы
     text = (getattr(message, "text", "") or "").strip()
     if not text:
         return
@@ -924,6 +956,8 @@ async def _react(client, message, text: str, buyer: str) -> None:
         if c.ai_suggest:
             draft = await ai_draft(text, buyer)
             if draft:
+                from utils.variables import neutralize
+                draft = neutralize(draft)     # ответ ИИ — не шаблон: без $sleep= / $photo=
                 if c.ai_auto and c.mode == "auto" and not looks_secret(draft) \
                         and _auto_count_today(acc, chat_id) < c.max_auto_per_chat:
                     await asyncio.sleep(random.uniform(c.auto_delay_min, max(c.auto_delay_min, c.auto_delay_max)))

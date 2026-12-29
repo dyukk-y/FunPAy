@@ -199,10 +199,15 @@ async def _on_message(message) -> None:
     """Записываем покупателя как уникальный чат (для конверсии)."""
     if not config_manager.settings.analytics.enabled:
         return
-    own_id = config_manager.settings.funpay.account_id
+    from core import deal_side
+    from core.funpay_client import accounts_manager
+    client = accounts_manager.client_for(message)
+    own_id = client.own_id or config_manager.settings.funpay.account_id
     author_id = getattr(message, "author_id", None)
     if not author_id or author_id == own_id or author_id == 0:
         return
+    if deal_side.is_purchase(message, client):
+        return            # продавец, у которого покупаете вы, — не ваш покупатель (не портит конверсию)
     try:
         with sqlite3.connect(DB_PATH) as con:
             now = time.time()

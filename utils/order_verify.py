@@ -3,8 +3,9 @@
 
 Текст «Покупатель X оплатил заказ #…» может написать в чат кто угодно — поэтому
 сообщение само по себе ничего не запускает. Перед тем как начать работу (или
-ответить на подтверждение) бот спрашивает FunPay: такой заказ есть, он МОЙ (я продавец),
-покупатель тот же, статус — оплачен / подтверждён. Только тогда — действуем.
+ответить на подтверждение) бот спрашивает FunPay: такой заказ есть, он МОЙ (я продавец,
+а не покупатель), покупатель тот же, статус — оплачен / подтверждён. Только тогда — действуем.
+Продавец в ответе FunPay не указан или свой ID неизвестен — проверка не пройдена (без догадок).
 """
 from __future__ import annotations
 
@@ -49,8 +50,14 @@ async def verify(order_id: str, buyer: Optional[str] = None, states: Iterable[st
     if order is None:
         return None
     client = _client(acc)
-    me = getattr(client.account, "id", None)
-    if me and getattr(order, "seller_id", me) not in (me, None):
+    me = getattr(client.account, "id", None) or getattr(client, "own_id", None)
+    if not me:
+        logger.warning(f"🔐 Заказ #{order_id}: не знаю свой ID на FunPay — не могу проверить, игнорирую")
+        return None
+    if getattr(order, "buyer_id", None) == me:
+        logger.info(f"🛍 Заказ #{order_id}: это ваша покупка (вы покупатель) — бот ничего не делает")
+        return None
+    if getattr(order, "seller_id", None) != me:
         logger.warning(f"🔐 Заказ #{order_id}: продавец не я — игнорирую")
         return None
     if buyer and (getattr(order, "buyer_username", "") or "").lower() != buyer.lower():

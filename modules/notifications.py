@@ -53,9 +53,14 @@ def _e(default: str) -> str:
 
 def _buyer_link(username: str, uid: Optional[int]) -> str:
     style = config_manager.settings.notification_style
+    name = _html.escape(str(username or "?"))
+    try:
+        uid = int(uid) if uid else None
+    except (TypeError, ValueError):
+        uid = None
     if style.show_buyer_link and uid:
-        return f'<a href="https://funpay.com/users/{uid}/">{username}</a>'
-    return username or "?"
+        return f'<a href="https://funpay.com/users/{uid}/">{name}</a>'
+    return name
 
 
 def _chat_link(chat_id: Any) -> str:
@@ -78,32 +83,30 @@ def _detect_sender_role(message) -> tuple:
     if author_id == 0:
         return ("🤖", "FunPay (системное)")
 
-    author_lower = author.lower()
-
-    support_kw = ["поддержка", "support", "funpay", "фанпей", "fp_support"]
-    if any(k in author_lower for k in support_kw):
-        return ("🆘", "FunPay (поддержка)")
-
-    arb_kw = ["арбитраж", "arbitrage", "арбитр", "mediator"]
-    if any(k in author_lower for k in arb_kw):
-        return ("⚖️", "Арбитраж")
-
-    mod_kw = ["модератор", "moderator", "admin", "администратор"]
-    if any(k in author_lower for k in mod_kw):
-        return ("👮", "Модератор")
+    # Сотрудник FunPay — только по значку у сообщения (FunPayAPI: is_support / is_arbitration / …).
+    # По нику нельзя: мошенник с ником «FunPay_Support» выглядел бы в уведомлении как поддержка.
+    if getattr(message, "is_arbitration", False):
+        return ("⚖️", "Арбитраж FunPay")
+    if getattr(message, "is_moderation", False):
+        return ("👮", "Модератор FunPay")
+    if getattr(message, "is_support", False):
+        return ("🆘", "Поддержка FunPay")
+    if getattr(message, "is_employee", False) and not getattr(message, "is_autoreply", False):
+        return ("🆘", "Сотрудник FunPay")
 
     return ("🛒", author)
 
 
 # ─── Клавиатура с 4 кнопками ─────────────────────────────────────────────────
 
-def kb_message_actions(chat_id: Any, chat_name: str, acc_index: int = 0) -> InlineKeyboardMarkup:
+def kb_message_actions(chat_id: Any, chat_name: str, acc_index: int = 0, purchase: bool = False) -> InlineKeyboardMarkup:
     """
     Клавиатура под уведомлением о сообщении.
 
     Содержит:
       ряд 1: 📨 Ответить · 📝 Шаблоны
       ряд 2: 🔍 Детали · 💬 FunPay: имя_чата
+      ряд 3 (чат вашей покупки): 💰 Это мой покупатель — если бот ошибся
 
     В callback-данные зашивается токен '<chat_id>@<индекс аккаунта>' —
     быстрый ответ уйдёт через тот же аккаунт, на который пришло сообщение.
@@ -112,7 +115,7 @@ def kb_message_actions(chat_id: Any, chat_name: str, acc_index: int = 0) -> Inli
     tok = f"{cid}@{acc_index}"
     chat_link = _chat_link(cid)
     safe_name = (chat_name or "Чат")[:20]
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [
             InlineKeyboardButton(text="📨 Ответить",  callback_data=f"qr:reply:{tok}"),
             InlineKeyboardButton(text="📝 Шаблоны",   callback_data=f"qr:tpl:{tok}"),
@@ -121,7 +124,11 @@ def kb_message_actions(chat_id: Any, chat_name: str, acc_index: int = 0) -> Inli
             InlineKeyboardButton(text="🔍 Детали чата",          callback_data=f"qr:info:{tok}"),
             InlineKeyboardButton(text=f"💬 FunPay: {safe_name} ↗", url=chat_link),
         ],
-    ])
+    ]
+    if purchase:
+        rows.append([InlineKeyboardButton(text="💰 Нет, это мой покупатель — пусть бот отвечает",
+                                          callback_data=f"qr:side:{tok}:s")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ─── Заглушение чатов ────────────────────────────────────────────────────────
@@ -302,6 +309,30 @@ def dispute_reason(message) -> Optional[str]:
     return None
 
 
+_DISPUTE_STATES = {"ORDER_REOPENED": ("PAID",), "REFUND_BY_ADMIN": ("REFUNDED", "PARTIALLY_REFUNDED"),
+                   "ORDER_CONFIRMED_BY_ADMIN": ("CLOSED",)}
+
+
+async def _text_only_dispute_confirmed(message) -> bool:
+    """Запасной режим чтения: «системность» видна только по тексту — его мог вписать собеседник.
+    Тревога только если FunPay подтверждает: заказ из текста есть, он ваш, статус соответствует."""
+    from utils.fp_system import message_type_name
+    text = getattr(message, "text", "") or ""
+    expected = _DISPUTE_STATES.get(message_type_name(text))
+    m = _re.search(r"#([A-Za-z0-9]{8})(?![A-Za-z0-9])", text)
+    if not expected or not m:
+        return False                    # «аккаунт ограничен» без номера заказа — по тексту не верим
+    from utils import order_verify
+    order = await order_verify.fetch(m.group(1).upper(), getattr(message, "_palto_acc", None))
+    if order is None:
+        return False
+    me = accounts_manager.client_for(message).own_id
+    if not me or me not in (getattr(order, "seller_id", None), getattr(order, "buyer_id", None)):
+        return False
+    st = getattr(getattr(order, "status", None), "name", "")
+    return st in expected
+
+
 @event_bus.on(Event.NEW_MESSAGE)
 async def watch_disputes(message) -> None:
     """Спор/модератор/поддержка — вызов владельца (не чаще раза в 6 ч на чат) при любых настройках уведомлений."""
@@ -309,10 +340,22 @@ async def watch_disputes(message) -> None:
         why = dispute_reason(message)
         if not why:
             return
+        if getattr(message, "_palto_text_only", False) and not await _text_only_dispute_confirmed(message):
+            logger.warning("🔐 «Системное» сообщение о споре в запасном режиме не подтвердилось на FunPay — "
+                           "не тревожу владельца")
+            return
         from core import alerts
         chat_id = getattr(message, "chat_id", None) or getattr(message, "node_id", None)
         chat_name = getattr(message, "chat_name", None) or getattr(message, "node_name", None) or "чат"
         body = _html.escape((getattr(message, "text", "") or "")[:600])
+        from core import deal_side
+        if chat_id and "ограничени" not in why and deal_side.is_purchase(message, chat_id=chat_id):
+            # Спор по ВАШЕЙ покупке (вы покупатель): магазин не затронут — сообщаем, но без паузы заказов
+            await _send_to_all(
+                f"{_acc_tag(message)}🛍 <b>По вашей покупке у «{_html.escape(str(chat_name))}»:</b> "
+                f"{_html.escape(why)}\n\n<i>{body}</i>\n\n"
+                f"<a href=\"{_html.escape(_chat_link(str(chat_id)), quote=True)}\">Открыть чат на FunPay ↗</a>")
+            return
         from aiogram.types import InlineKeyboardButton
         kb = alerts.default_markup(alerts.DISPUTE, str(chat_id))
         if chat_id:
@@ -402,7 +445,16 @@ async def notify_message(message) -> None:
         chat_id   = getattr(message, "chat_id", None) or getattr(message, "node_id", None)
         chat_name = getattr(message, "chat_name", None) or getattr(message, "node_name", None) or "Чат"
         body      = (getattr(message, "text", "") or "")[:1000]
-        if quiet:
+        # Чат вашей покупки (пишет продавец): бот тут не отвечает — значит, пересылаем вам всегда,
+        # даже в автономии, и с пометкой, чтобы не спутать с вашими покупателями
+        purchase_label = None
+        try:
+            from core import deal_side
+            if chat_id:
+                purchase_label = deal_side.label(client, chat_id)
+        except Exception as e:
+            logger.debug(f"deal_side.label: {e}")
+        if quiet and not purchase_label:
             if not is_own and not by_bot and author_id != 0 and body:
                 from utils.fp_system import is_system_text
                 if not is_system_text(body):
@@ -428,6 +480,8 @@ async def notify_message(message) -> None:
             return
 
         role_emoji, role_name = _detect_sender_role(message)
+        if purchase_label and role_emoji == "🛒":
+            role_emoji = "🏪"          # пишет продавец, у которого покупаете вы
 
         tag = _acc_tag(message)
         # Текст покупателя экранируем: «<3» или «<b>» в сообщении ломали HTML,
@@ -440,6 +494,17 @@ async def notify_message(message) -> None:
             if author_id == 0 or is_system_text(msg_text):
                 paid = parse_paid(msg_text)
                 from utils.ad_duration import is_ad_lot
+                if paid and author_id == 0:
+                    from core import deal_side
+                    if (paid[2] or "").lower() in deal_side.my_names(client):
+                        # «Покупатель <вы> оплатил заказ» — это ВЫ купили, а не у вас купили
+                        header = (f"{tag}🛍 <b>Вы купили:</b> {_html.escape(paid[0] or 'лот')}\n"
+                                  f"Заказ #{_html.escape(paid[1])} у «{_html.escape(str(chat_name))}» — "
+                                  "это ваша покупка, бот в этом чате за вас не отвечает")
+                        markup = kb_message_actions(chat_id, chat_name, acc_index=client.index, purchase=True)
+                        for uid in recipients:
+                            await _send_with_photo(uid, header, None, markup)
+                        return
                 if paid and config_manager.settings.ad_flow.enabled and is_ad_lot(paid[0]):
                     # Вместо «Куплено: лот» приходит карточка заказа рекламы (modules/ad_orders.py)
                     logger.info(f"📨 оплата {paid[1]}: уведомление — карточкой заказа рекламы")
@@ -458,6 +523,8 @@ async def notify_message(message) -> None:
             header = f"{tag}{role_emoji} <b>{role_name}:</b> {safe_body or '(без текста)'}"
         if ad_label:
             header = f"<b>{_html.escape(ad_label)}</b>\n{header}"
+        if purchase_label and not paid:
+            header = f"<b>{_html.escape(purchase_label)}</b>\n{header}"
 
         # Имена картинок ссылками (как Example.png на референсе)
         if images:
@@ -467,7 +534,7 @@ async def notify_message(message) -> None:
                 links.append(f'<a href="{_html.escape(img_url, quote=True)}">{_html.escape(fname)}</a>')
             header += "\n" + " ".join(links)
 
-        markup = kb_message_actions(chat_id, chat_name, acc_index=client.index)
+        markup = kb_message_actions(chat_id, chat_name, acc_index=client.index, purchase=bool(purchase_label))
         first_photo = images[0] if images else None
 
         for uid in recipients:
@@ -546,13 +613,31 @@ async def notify_order_refunded(order) -> None:
 
 @event_bus.on(Event.NEW_REVIEW)
 async def notify_review(review) -> None:
+    """«Новый отзыв» — только об отзыве ВАМ (вы продавец). Ваш собственный отзыв продавцу — не «новый отзыв»."""
     if not config_manager.settings.notifications.new_reviews or _quiet():
         return
-    stars    = int(getattr(review, "stars", 0) or 0)
-    rev_text = (getattr(review, "text", "") or "")[:200]
-    order_id = getattr(review, "order_id", "?")
-    text     = f"{_acc_tag(review)}{_e('⭐ ')}<b>Новый отзыв</b>\n{'⭐' * stars}\n#{order_id}\n\n{rev_text}"
-    await _send_to_all(text)
+    try:
+        from core import deal_side
+        info = await deal_side.review_info(review)
+    except Exception as e:
+        logger.warning(f"notify_review: {e}")
+        info = None
+    if info is None:
+        return
+    if info.mine:
+        logger.info(f"📨 отзыв к заказу #{info.order_id} — ваш отзыв продавцу, уведомление не нужно")
+        return
+    head = "Отзыв изменён" if info.kind == "changed" else "Новый отзыв"
+    stars = "⭐" * info.stars if 1 <= info.stars <= 5 else ""
+    lines = [f"{_acc_tag(review)}{_e('⭐ ')}<b>{head}</b> от {_html.escape(info.buyer)}"]
+    if stars:
+        lines.append(stars)
+    lines.append(f"Заказ #{_html.escape(info.order_id)}")
+    if info.text:
+        lines.append(f"\n<i>{_html.escape(info.text[:600])}</i>")
+    if not info.verified:
+        lines.append("\n(оценку не удалось получить с FunPay — проверьте на сайте)")
+    await _send_to_all("\n".join(lines))
 
 
 @event_bus.on("delivery_sent")

@@ -101,6 +101,7 @@ def main():
         "core.event_bus",
         "core.proxy_check",
         "core.funpay_client",
+        "core.deal_side",
         "bot.states",
         "bot.keyboards",
         "bot.handlers.auth",

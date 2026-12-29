@@ -153,7 +153,7 @@ async def _secret_input(user_id: int, data: Dict[str, Any]) -> bool:
 PUBLIC_CALLBACKS = {"info:about"}
 # Деньги, секреты, возвраты и доступ — только владельцу (админу), не менеджеру с одноразовым ключом.
 ADMIN_ONLY_PREFIXES = ("wd:", "prx:", "gk:", "usr:", "rf:", "acc:", "sys:gk", "sys:ua", "ai:key",
-                       "ai:provider", "sh:", "wm:set:", "wm:stop", "wm:man:", "al:", "plg:")
+                       "ai:provider", "sh:", "wm:set:", "wm:stop", "wm:man:", "al:", "plg:", "qr:side:")
 
 
 def callback_allowed(user_id: int, data: str) -> bool:
