@@ -190,7 +190,7 @@ def kb_order_paid(s) -> InlineKeyboardMarkup:
     b.button(text=f"{_e(p.enabled)} Включено", callback_data="paid:toggle")
     b.button(text="✏️ Изменить текст", callback_data="paid:text")
     b.button(text=f"⏱ Пауза: {p.delay_sec} сек", callback_data="paid:delay")
-    b.button(text=f"{_e(s.notification_style.short_paid_messages)} Системные сообщения: только «Куплено: лот»",
+    b.button(text=f"{_e(s.notification_style.short_paid_messages)} Оплата в чате — карточкой «Новая продажа»",
              callback_data="paid:short")
     b.button(text="⬅️ Назад", callback_data="menu:automation")
     b.adjust(1)
@@ -415,6 +415,7 @@ def kb_notification_style(s) -> InlineKeyboardMarkup:
     b.button(text=f"{_e(ns.show_lot_link)} Ссылка на лот", callback_data="nst:t:show_lot_link")
     b.button(text=f"{_e(ns.show_balance_after_order)} Баланс после заказа", callback_data="nst:t:show_balance_after_order")
     b.button(text=f"{_e(ns.compact_mode)} Компактный режим", callback_data="nst:t:compact_mode")
+    b.button(text=f"{_e(getattr(ns, 'effects', True))} Эффекты: 🎉 продажа, ❤️ отзыв 5★", callback_data="nst:t:effects")
     b.button(text=f"{_e(ns.show_own_messages)} Показывать свои сообщения", callback_data="nst:t:show_own_messages")
     b.button(text="⬅️ Назад", callback_data="menu:system")
     b.adjust(1)

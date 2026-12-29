@@ -996,14 +996,18 @@ async def _suggest(acc, chat_id, chat_name, buyer, question, variants) -> None:
          InlineKeyboardButton(text="🙈 Не надо", callback_data=f"sb:skip:{pid}")],
         [InlineKeyboardButton(text="📨 Ответить своим текстом", callback_data=f"qr:reply:{chat_id}@{acc}")],
     ])
+    from utils import rich
     if len(variants) == 1:
-        body = f"💬 <code>{_esc(variants[0][0][:1500])}</code> <i>({_esc(variants[0][2])})</i>"
+        body = f"💬 <b>Ответ</b> · <i>{_esc(variants[0][2])}</i>\n" + rich.quote(variants[0][0], limit=1500)
     else:
-        body = "\n\n".join(f"<b>{n}.</b> <code>{_esc(a[:600])}</code> <i>({_esc(lbl)})</i>"
-                            for n, (a, _, lbl) in enumerate(variants, 1))
-    await _notify(acc, chat_id, chat_name,
-                  f"💡 <b>Готовый ответ</b> для {_esc(buyer)}\n❓ {_esc(question[:300])}\n\n{body}\n\n"
-                  f"<i>{'Нажмите «Отправить»' if len(variants) == 1 else 'Нажмите номер варианта'} — отправлю покупателю.</i>", kb)
+        body = "\n".join(f"<b>{n}.</b> <i>{_esc(lbl)}</i>\n" + rich.quote(a, limit=600)
+                         for n, (a, _, lbl) in enumerate(variants, 1))
+    await _notify(acc, chat_id, chat_name, rich.join(
+        rich.title("💡", "Готовый ответ", "для " + rich.b(buyer)),
+        "❓ <b>Вопрос</b>\n" + rich.quote(question, limit=300, expandable=False),
+        body,
+        rich.i(("Нажмите «Отправить»" if len(variants) == 1 else "Нажмите номер варианта") + " — отправлю покупателю.")),
+        kb)
 
 
 async def _notify(acc, chat_id, chat_name, text, kb) -> None:

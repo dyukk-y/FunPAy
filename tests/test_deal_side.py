@@ -209,8 +209,8 @@ def test_my_purchase_chat_bot_stays_silent(world):
     assert str(BUY_CHAT) not in _pending(w.ai)            # ИИ не готовит ответ продавцу
     assert w.reacted == []                                # «мозг продаж» не отвечает и не подсказывает
     texts = w.bot.texts()
-    assert any("🛍 <b>Вы купили:</b>" in t and "BUY00001" in t for t in texts), texts
-    assert not any("🛒 <b>Куплено" in t for t in texts)
+    assert any("🛍 <b>Вы купили</b>" in t and "BUY00001" in t for t in texts), texts
+    assert not any("Новая продажа" in t for t in texts)
     seller_note = [t for t in texts if "Ключ есть" in t]
     assert seller_note and "🛍 Ваша покупка #BUY00001" in seller_note[0] and "🏪" in seller_note[0]
     # ваши ответы продавцу не попадают в обучение

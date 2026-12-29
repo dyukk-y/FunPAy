@@ -62,6 +62,17 @@ def _esc(x) -> str:
     return html.escape(str(x or ""))
 
 
+def _a(url, text: str = "") -> str:
+    """Ссылка кликабельно: «открыть пост ↗» вместо длинного адреса."""
+    from utils import rich
+    u = str(url or "")
+    if not u:
+        return ""
+    if not text:
+        text = "открыть ↗"
+    return rich.link(text, u) if u.startswith(("https://", "http://")) else _esc(u)
+
+
 def _dur_line(e: dict) -> str:
     if e.get("hours") is None:
         return "⏱ <b>Срок не указан в лоте</b> — выберите ниже 👇"
@@ -78,8 +89,10 @@ def render(e: dict) -> str:
     """Текст карточки по текущему состоянию заказа."""
     from modules import ad_autopost as ap
     p = e.get("post")
-    lines = [f"📢 <b>Реклама · заказ #{_esc(e['order_id'])}</b>",
-             f"👤 {_esc(e.get('buyer') or '?')}" + (f" · 💰 {_esc(e['price'])} ₽" if e.get("price") else ""),
+    from utils import rich
+    order_url = rich.order_url(e["order_id"])
+    lines = [f"📢 <b>Реклама · заказ #{_esc(e['order_id'])}</b>" + (f" {rich.link('↗', order_url)}" if order_url else ""),
+             f"👤 <b>{_esc(e.get('buyer') or '?')}</b>" + (f" · 💰 <b>{_esc(e['price'])} ₽</b>" if e.get("price") else ""),
              f"🛒 {_esc(e.get('lot') or 'лот')}",
              _dur_line(e), LINE, f"✅ Оплачен · {_t(e.get('ts'))}"]
     story = (e.get("where") or "") == "в истории"
@@ -88,16 +101,16 @@ def render(e: dict) -> str:
     if p is None:
         # ручной режим: пост публикуете вы
         if sent:
-            lines.append(f"✅ Ссылка отправлена покупателю · {_t(e.get('sent_ts'))}\n    {_esc(e.get('link'))}")
+            lines.append(f"✅ Ссылка отправлена покупателю · {_t(e.get('sent_ts'))} — {_a(e.get('link'), 'пост ↗')}")
         elif e.get("status") == "need_duration":
-            lines.append(f"🔗 Ссылка получена: {_esc(e.get('link'))}\n⚠️ Укажите срок — и я отправлю её покупателю")
+            lines.append(f"🔗 Ссылка получена: {_a(e.get('link'), 'пост ↗')}\n⚠️ Укажите срок — и я отправлю её покупателю")
         else:
             lines.append("⏳ <b>Пост публикуете вы</b> — когда выйдет, просто пришлите мне ссылку")
     else:
         st = p.get("stage")
         has = bool(ap.post_text(p) or p.get("images") or p.get("kind") == "repost")
         if p.get("kind") == "repost":
-            lines.append(f"✅ Репост: {_esc(p['repost']['link'])}")
+            lines.append(f"✅ Репост: {_a(p['repost']['link'], 'что репостнуть ↗')}")
         elif has:
             got = []
             if ap.post_text(p):
@@ -136,7 +149,7 @@ def render(e: dict) -> str:
             else:
                 lines.append("✍️ <b>Публикуете вы</b> — пришлите мне ссылку на пост")
         if st == ap.PUBLISHED:
-            lines.append(f"✅ Опубликован · {_t(p.get('published_ts'))} — {_esc(p.get('link'))}")
+            lines.append(f"✅ Опубликован · {_t(p.get('published_ts'))} — {_a(p.get('link'), 'открыть пост ↗')}")
             extra = []
             if p.get("top_until") and p["top_until"] > time.time():
                 extra.append(f"🔝 топ до {_t(p['top_until'])}")
@@ -148,7 +161,7 @@ def render(e: dict) -> str:
                 lines.append(" · ".join(extra))
         if sent:
             if st != ap.PUBLISHED:
-                lines.append(f"✅ Ссылка: {_esc(e.get('link'))}")
+                lines.append(f"✅ Ссылка: {_a(e.get('link'), 'пост ↗')}")
             lines.append(f"✅ Покупателю отправлены ссылка и срок · {_t(e.get('sent_ts'))}")
         elif e.get("status") == "need_duration":
             lines.append("⚠️ Укажите срок — и я отправлю покупателю ссылку")

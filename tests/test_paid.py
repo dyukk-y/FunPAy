@@ -32,8 +32,9 @@ def notif(monkeypatch):
 
     sent = []
 
-    async def fake(uid, text, photo, markup=None):
+    async def fake(uid, text, photo, markup=None, effect=None):
         sent.append(text)
+        n._last_effect = effect
 
     client = NS(own_id=1, acc_cfg=None, index=0, is_recent_outgoing=lambda *a: False)
     monkeypatch.setattr(n, "_send_with_photo", fake)
@@ -52,10 +53,45 @@ def _msg(author_id, text, author="FunPay"):
               by_bot=False, image_link=None)
 
 
+def _is_sale_card(text):
+    return (text.startswith("🛒 <b>Новая продажа</b>")
+            and '<a href="https://funpay.com/orders/ABCD1234/">#ABCD1234</a>' in text
+            and "📦 Telegram, Реклама, Пост в канале на 24 ч" in text and "Vasya123" in text
+            and "не забудьте" not in text)
+
+
 def test_paid_system_message_is_short(notif):
     n, sent = notif
     asyncio.run(n.notify_message(_msg(0, PAID)))
-    assert sent == ["🛒 <b>Куплено:</b> Telegram, Реклама, Пост в канале на 24 ч"]
+    assert len(sent) == 1 and _is_sale_card(sent[0]), sent
+    from utils import rich
+    assert n._last_effect == rich.EFFECT_PARTY                     # 🎉 при продаже
+
+
+def test_one_card_per_sale(notif, monkeypatch):
+    """FunPay сообщает о продаже трижды (NEW_ORDER, ORDER_PAID, «оплатил» в чате) — карточка одна."""
+    n, sent = notif
+    from config.settings import config_manager
+    monkeypatch.setattr(config_manager.settings.notification_style, "show_balance_after_order", False)
+    calls = []
+
+    async def fake_all(text, markup=None, photo_url=None, effect=None):
+        calls.append((text, markup))
+    monkeypatch.setattr(n, "_send_to_all", fake_all)
+    order = NS(id="ABCD1234", description="Пост в канале на 24 ч", price=700.0, currency=NS(name="RUB"),
+               buyer_username="Vasya123", buyer_id=42, chat_id="users-1-42", _palto_acc=0)
+    asyncio.run(n.notify_new_order(order))
+    asyncio.run(n.notify_order_paid(order))
+    asyncio.run(n.notify_message(_msg(0, PAID)))
+    assert len(calls) == 1 and not sent
+    text, kb = calls[0]
+    assert "<b>700 ₽</b>" in text and '<a href="https://funpay.com/users/42/">Vasya123</a>' in text
+    urls = [b.url for row in kb.inline_keyboard for b in row if b.url]
+    assert urls == ["https://funpay.com/orders/ABCD1234/"]
+    assert [b.callback_data for row in kb.inline_keyboard for b in row if b.callback_data] == ["qr:reply:users-1-42@0"]
+    other = NS(id="ZZZZ0000", description="Ключ", price=100, buyer_username="Bob", buyer_id=7, _palto_acc=0)
+    asyncio.run(n.notify_new_order(other))
+    assert len(calls) == 2                                         # другая продажа — своя карточка
 
 
 def test_buyer_html_is_escaped(notif):
@@ -110,7 +146,7 @@ def test_fallback_system_message_is_short(notif):
     n, sent = notif
     # в резервном режиме автор — покупатель, ID — ID чата
     asyncio.run(n.notify_message(_msg(5, PAID, author="Vasya123")))
-    assert sent == ["🛒 <b>Куплено:</b> Telegram, Реклама, Пост в канале на 24 ч"]
+    assert len(sent) == 1 and _is_sale_card(sent[0]), sent
 
 
 def test_other_system_messages_not_forwarded(notif):

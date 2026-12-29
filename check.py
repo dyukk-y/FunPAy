@@ -102,6 +102,7 @@ def main():
         "core.proxy_check",
         "core.funpay_client",
         "core.deal_side",
+        "utils.rich",
         "bot.states",
         "bot.keyboards",
         "bot.handlers.auth",

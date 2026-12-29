@@ -125,53 +125,48 @@ async def qr_templates(c: CallbackQuery) -> None:
 async def qr_info(c: CallbackQuery) -> None:
     token = c.data.split(":", 2)[2]
     chat_id, client = _client_from_token(token)
-    # Пытаемся получить информацию о чате через FunPayAPI
-    info_lines = [f"🔍 <b>Детали чата</b>", f"", f"💬 ID чата: <code>{chat_id}</code>"]
+    # Карточка чата: собеседник, что смотрит, кто вы здесь (utils/rich.py)
+    from aiogram.types import CopyTextButton
 
+    from utils import rich
+    who = ""
+    rows_info = [("💬", f"ID: <code>{rich.esc(chat_id)}</code>")]
     if client.account:
         try:
-            # Пробуем получить историю чата через API
             chat = await asyncio.get_running_loop().run_in_executor(None, client.account.get_chat, int(chat_id))
             if chat:
                 # Текст с FunPay (ник, название лота) — экранируем: «<» в нём ломал сообщение целиком
-                buyer_name = getattr(chat, "name", None) or "?"
-                info_lines.append(f"👤 Собеседник: <b>{html.escape(str(buyer_name))}</b>")
+                who = str(getattr(chat, "name", None) or "")
                 looking = getattr(chat, "looking_text", None)
                 link = getattr(chat, "looking_link", None) or ""
                 if looking:
-                    if str(link).startswith("https://funpay.com/"):
-                        info_lines.append(f"👀 Смотрит: <a href=\"{html.escape(link, quote=True)}\">"
-                                          f"{html.escape(str(looking))[:120]}</a>")
-                    else:
-                        info_lines.append(f"👀 Смотрит: {html.escape(str(looking))[:120]}")
+                    lot = rich.cut(str(looking), 120)
+                    rows_info.append(("👀", "Смотрит: " + (rich.link(lot, link) if str(link).startswith(
+                        "https://funpay.com/") else rich.esc(lot))))
         except Exception as e:
             logger.debug(f"get_chat {chat_id}: {e}")
-            info_lines.append("⚠️ Не удалось загрузить детали (FunPay не подключён)")
+            rows_info.append(("⚠️", "Не удалось загрузить детали с FunPay"))
     else:
-        info_lines.append("⚠️ FunPay не подключён")
+        rows_info.append(("⚠️", "FunPay не подключён"))
 
     side_line, flip = _side_info(client, chat_id)
-    info_lines += [
-        "",
-        side_line,
-        "",
-        f"🔗 <a href=\"https://funpay.com/chat/?node={html.escape(str(chat_id))}\">Открыть чат на FunPay ↗</a>",
-    ]
+    if side_line:
+        rows_info.append(side_line)
+    text = rich.join(rich.title("🔍", "Детали чата", rich.b(who) if who else ""), rich.tree(rows_info))
 
-    rows = [[
+    rows = []
+    if flip:
+        rows.append([InlineKeyboardButton(text=flip[0], callback_data=f"qr:side:{token}:{flip[1]}")])
+    nav = [InlineKeyboardButton(text="📋 Скопировать ID", copy_text=CopyTextButton(text=str(chat_id)[:256]))]
+    if rich.chat_url(chat_id):
+        nav.insert(0, InlineKeyboardButton(text="💬 Открыть на FunPay ↗", url=rich.chat_url(chat_id)))
+    rows.append(nav)
+    rows.append([
         InlineKeyboardButton(text="🔇 Заглушить чат", callback_data=f"qr:mutemenu:{token}"),
         InlineKeyboardButton(text="❌ Закрыть",       callback_data=f"qr:cancel:{token}"),
-    ]]
-    if flip:
-        rows.insert(0, [InlineKeyboardButton(text=flip[0], callback_data=f"qr:side:{token}:{flip[1]}")])
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
-
-    await c.message.answer(
-        "\n".join(l for l in info_lines if l is not None),
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        reply_markup=kb
-    )
+    ])
+    await c.message.answer(text, parse_mode="HTML", disable_web_page_preview=True,
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await c.answer()
 
 
@@ -183,15 +178,15 @@ def _side_info(client, chat_id):
     except Exception:
         return "", None
     if cur is None:
-        return ("🧭 Кто вы в этом чате, бот ещё не знает (считает продажей).",
+        return ("🧭 Кто вы здесь, бот ещё не знает — считает продажей",
                 ("🛍 Это моя покупка — боту не отвечать", "p"))
     why = {"order": f"по заказу #{cur.order_id}" if cur.order_id else "по заказу",
            "started": "переписку начали " + ("вы" if cur.side == "purchase" else "собеседник"),
            "owner": "вы так отметили", "default": "по умолчанию"}.get(cur.how, cur.how)
     if cur.side == "purchase":
-        return (f"🧭 Здесь <b>вы покупатель</b> ({html.escape(why)}) — бот продавцу не отвечает.",
+        return (f"🧭 Здесь <b>вы покупатель</b> <i>({html.escape(why)})</i> — бот продавцу не отвечает",
                 ("💰 Нет, это мой покупатель — пусть бот отвечает", "s"))
-    return (f"🧭 Здесь <b>вы продавец</b> ({html.escape(why)}) — бот отвечает как обычно.",
+    return (f"🧭 Здесь <b>вы продавец</b> <i>({html.escape(why)})</i> — бот отвечает как обычно",
             ("🛍 Нет, это моя покупка — боту не отвечать", "p"))
 
 
