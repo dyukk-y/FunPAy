@@ -1,5 +1,6 @@
-"""🤖/✋/🚀 Переключатель режима: /auto, /manual, /autonomy, кнопка в главном меню и «✋ Ручной режим»
-под вызовами и сводкой. Переход на ручной — мгновенный: автономия выключается до любых вопросов."""
+"""🤖/✋/🚀/🟢 Переключатель режима: /auto, /manual, /autonomy, /simple, кнопка в главном меню и «✋ Ручной
+режим» под вызовами и сводкой. Переход на ручной — мгновенный: автономия выключается до любых вопросов.
+Вход в простой режим и выход из него применяются перезапуском бота (около 5 секунд)."""
 from __future__ import annotations
 
 import html
@@ -14,6 +15,14 @@ from modules import work_mode as wm
 
 router = Router(name="work_mode")
 STOP_CB = "wm:stop"           # «✋ Ручной режим» под вызовом/сводкой: мгновенно, новым сообщением
+SIMPLE_YES_CB = "wm:simple:yes"
+RESTART_DELAY = 3.0           # успеть отправить ответ до перезапуска
+
+
+def _restart() -> None:
+    """Простой режим включается/выключается перезапуском: фоновые задачи запускаются по режиму при старте."""
+    from utils.restart import restart_soon
+    restart_soon(RESTART_DELAY)
 
 
 def _kb(rows) -> types.InlineKeyboardMarkup:
@@ -45,8 +54,13 @@ def screen_text(extra: str = "") -> str:
             lines += [html.escape(sl), ""]
     except Exception:
         pass
-    lines += ["<i>Переключать можно когда угодно: /autonomy, /auto, /manual. ✋ Ручной включается мгновенно — "
-              "бот сразу перестаёт решать что-либо без вас.</i>"]
+    lines += ["<i>Переключать можно когда угодно: /autonomy, /auto, /manual, /simple. ✋ Ручной включается "
+              "мгновенно — бот сразу перестаёт решать что-либо без вас. 🟢 Простой включается и выключается "
+              "перезапуском бота (около 5 секунд).</i>"]
+    from core import simple
+    if cur == wm.SIMPLE and simple.env_on():
+        lines += ["", "⚠️ Простой режим включён переменной <code>SIMPLE_MODE</code> в панели хостинга — "
+                      "чтобы выйти, уберите её и перезапустите бота."]
     if extra:
         lines += ["", f"✅ {html.escape(extra)}"]
     return "\n".join(lines)
@@ -54,8 +68,11 @@ def screen_text(extra: str = "") -> str:
 
 def screen_kb() -> types.InlineKeyboardMarkup:
     cur = wm.current()
-    return _kb([[(("✅ " if cur == m else "") + wm.label(m), f"wm:set:{m}")] for m in wm.MODES]
-               + [[("⬅️ В главное меню", "menu:main")]])
+    rows = [[(("✅ " if cur == m else "") + wm.label(m), f"wm:set:{m}")] for m in wm.MODES]
+    if cur == wm.SIMPLE:
+        target = wm.simple_exit_target()
+        rows.insert(0, [(f"↩️ Выйти из простого → {wm.label(target)}", f"wm:set:{target}")])
+    return _kb(rows + [[("⬅️ В главное меню", "menu:main")]])
 
 
 async def _show(target, extra: str = "", edit: bool = False) -> None:
@@ -114,7 +131,55 @@ def _autonomy_confirm():
         return None
 
 
+async def _enter_simple(target, edit: bool, confirmed: bool = False) -> None:
+    warnings = wm.simple_warnings()
+    if warnings and not confirmed:
+        text = ("🟢 <b>Простой режим</b>\n\n" + "\n".join(f"• {html.escape(x)}" for x in wm.describe(wm.SIMPLE))
+                + "\n\n<b>Обратите внимание:</b>\n" + "\n".join(f"⚠️ {html.escape(w)}" for w in warnings))
+        await _reply(target, text, _kb([[("🟢 Включить простой режим", SIMPLE_YES_CB)],
+                                        [("⬅️ Отмена", "wm:menu")]]), edit)
+        return
+    res = wm.apply(wm.SIMPLE)
+    try:
+        from core import refunds
+        await refunds.ask_held()
+    except Exception:
+        pass
+    await _reply(target, f"🟢 <b>{html.escape(res)}</b>\n\n"
+                         "Бот держит аккаунт онлайн, поднимает лоты и присылает вам сообщения покупателей — "
+                         "отвечайте кнопкой «📨 Ответить» под сообщением. Остальное и системные сообщения выключены.\n\n"
+                         "<i>Перезапускаюсь, чтобы применить, — около 5 секунд. Выйти: /simple или /mode.</i>",
+                 None, edit)
+    _restart()
+
+
+async def _leave_simple(target, mode: str, edit: bool) -> None:
+    from core import simple
+    if simple.env_on():
+        await _reply(target, "🟢 Простой режим включён переменной <code>SIMPLE_MODE</code> в панели хостинга. "
+                             "Чтобы выйти, уберите её там и перезапустите бота.", None, edit)
+        return
+    from config.settings import config_manager
+    config_manager.settings.simple_mode.enabled = False
+    config_manager.save()
+    if mode == wm.AUTONOMY:
+        res = wm.apply(wm.AUTONOMY)       # автономия была до простого режима — возвращаем без повторных вопросов
+    elif mode == wm.MANUAL:
+        res = wm.apply(wm.MANUAL, in_flight="finish")
+    else:
+        res = wm.apply(mode)
+    await _reply(target, f"✅ <b>{html.escape(res)}</b>\n\n<i>Перезапускаюсь, чтобы включить остальные функции, — "
+                         "около 5 секунд.</i>", None, edit)
+    _restart()
+
+
 async def _switch(target, mode: str, edit: bool) -> None:
+    if mode == wm.SIMPLE:
+        await _enter_simple(target, edit)
+        return
+    if wm.current() == wm.SIMPLE:
+        await _leave_simple(target, mode, edit)
+        return
     if mode == wm.MANUAL:
         await go_manual(target, edit)
         return
@@ -160,6 +225,25 @@ async def cmd_autonomy(msg: types.Message) -> None:
         await _switch(msg, wm.AUTONOMY, edit=False)
 
 
+@router.message(Command("simple"))
+async def cmd_simple(msg: types.Message) -> None:
+    if _admin(msg):
+        if wm.current() == wm.SIMPLE:
+            await _show(msg, "Простой режим уже включён — выйти можно кнопкой ниже.")
+            return
+        await _switch(msg, wm.SIMPLE, edit=False)
+
+
+@router.callback_query(F.data == SIMPLE_YES_CB)
+async def wm_simple_yes(c: types.CallbackQuery) -> None:
+    if not _admin(c):
+        await c.answer("⛔ Только для админов", show_alert=True); return
+    if wm.current() == wm.SIMPLE:
+        await c.answer("Уже включён"); return
+    await _enter_simple(c.message, edit=True, confirmed=True)
+    await c.answer("🟢 Простой режим")
+
+
 @router.message(Command("mode"))
 async def cmd_mode(msg: types.Message) -> None:
     if _admin(msg):
@@ -181,6 +265,9 @@ async def wm_stop(c: types.CallbackQuery) -> None:
         await c.answer("⛔ Только для админов", show_alert=True); return
     if wm.current() == wm.MANUAL:
         await c.answer("Уже включён ✋ ручной режим"); return
+    if wm.current() == wm.SIMPLE:
+        await _leave_simple(c.message, wm.MANUAL, edit=False)
+        await c.answer("✋ Ручной режим"); return
     await go_manual(c.message, edit=False)
     await c.answer("✋ Ручной режим")
 

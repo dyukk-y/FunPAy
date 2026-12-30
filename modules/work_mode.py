@@ -19,7 +19,11 @@
     сам проверяет посты и отвечает на вопросы по данным лота;
   • пишет вам только в шести случаях (core/alerts.py), остальное — в ежедневной сводке.
 
-В любом режиме работают: онлайн 24/7, автоподнятие, обучение на ваших ответах,
+🟢 Простой (/simple): бот только держит аккаунт онлайн, поднимает лоты и пересылает вам сообщения —
+  отвечаете вы кнопкой «📨 Ответить». Всё остальное и системные сообщения выключены (core/simple.py).
+  Включается и выключается перезапуском бота (около 5 секунд); настройки модулей не меняются.
+
+В остальных режимах работают: онлайн 24/7, автоподнятие, обучение на ваших ответах,
 благодарность и просьба об отзыве после подтверждения заказа.
 
 Режим не хранится отдельно — он определяется настройками (автопубликация + режим
@@ -33,11 +37,14 @@ from typing import List
 from config.settings import config_manager
 from utils.logger import logger
 
-AUTO, MANUAL, MIXED, AUTONOMY = "auto", "manual", "mixed", "autonomy"
-MODES = (AUTONOMY, AUTO, MANUAL)
+AUTO, MANUAL, MIXED, AUTONOMY, SIMPLE = "auto", "manual", "mixed", "autonomy", "simple"
+MODES = (AUTONOMY, AUTO, MANUAL, SIMPLE)
 
 
 def current() -> str:
+    from core import simple
+    if simple.on():
+        return SIMPLE
     s = config_manager.settings
     ad_auto = s.ad_post.enabled
     replies_auto = s.sales_brain.mode == "auto"
@@ -51,10 +58,15 @@ def current() -> str:
 
 def label(mode: str = "") -> str:
     return {AUTONOMY: "🚀 Автономный", AUTO: "🤖 Автоматический", MANUAL: "✋ Ручной",
-            MIXED: "🔀 Смешанный"}[mode or current()]
+            MIXED: "🔀 Смешанный", SIMPLE: "🟢 Простой"}[mode or current()]
 
 
 def describe(mode: str) -> List[str]:
+    if mode == SIMPLE:
+        return ["🟢 Бот только держит аккаунт онлайн, поднимает лоты и присылает вам сообщения покупателей — "
+                "отвечаете вы кнопкой «📨 Ответить»",
+                "⛔ Автоответы, реклама, автовыдача, возвраты, ИИ и системные сообщения (память, сбои, сводка) "
+                "выключены. Пишет только если нужен новый golden_key"]
     if mode == AUTONOMY:
         return ["Всё, что в автоматическом, и ещё: бот сам делает возвраты в понятных случаях (в пределах лимитов), "
                 "сам проверяет посты и отвечает на вопросы покупателей по данным лота",
@@ -83,6 +95,9 @@ def apply(mode: str, in_flight: str = "finish") -> str:
     prev = current()
     s = config_manager.settings
     was_autonomous = bool(s.autonomy.enabled)
+    if mode == SIMPLE:
+        return _enter_simple(prev, was_autonomous)
+    s.simple_mode.enabled = False         # выход из простого режима (вступит в силу после перезапуска)
     s.ad_flow.enabled = True              # карточки заказов и отправка ссылки покупателю есть всегда
     if mode == MANUAL:
         s.autonomy.enabled = False        # первым делом: решения без вас прекращаются сразу
@@ -115,6 +130,58 @@ def apply(mode: str, in_flight: str = "finish") -> str:
     note = (" " + " ".join(notes)) if notes else ""
     logger.info(f"Режим работы: {label(mode)}.{note}")
     return f"Режим: {label(mode)}.{note}"
+
+
+def _enter_simple(prev: str, was_autonomous: bool) -> str:
+    s = config_manager.settings
+    if prev != SIMPLE:
+        s.simple_mode.previous = prev if prev in (AUTONOMY, AUTO, MANUAL) else MANUAL
+    s.simple_mode.enabled = True
+    s.autonomy.enabled = False            # никаких решений без вас; при выходе вернётся прежний режим
+    config_manager.save()
+    notes: List[str] = []
+    if was_autonomous:
+        held = _hold_refunds()
+        if held:
+            notes.append(f"Возвраты, которые ещё не ушли ({held}), остановлены.")
+    if prev != SIMPLE:
+        try:
+            from core import decisions
+            decisions.log(None, f"mode:{SIMPLE}", f"{label(prev)} → {label(SIMPLE)}")
+        except Exception as e:
+            logger.debug(f"work_mode: журнал: {e}")
+    note = (" " + " ".join(notes)) if notes else ""
+    logger.info(f"Режим работы: {label(SIMPLE)}.{note}")
+    return f"Режим: {label(SIMPLE)}.{note}"
+
+
+def simple_exit_target() -> str:
+    """В какой режим вернуться из простого: тот, что был до него (по умолчанию — ручной)."""
+    prev = config_manager.settings.simple_mode.previous
+    return prev if prev in (AUTONOMY, AUTO, MANUAL) else MANUAL
+
+
+def simple_warnings() -> List[str]:
+    """Что перестанет делаться само при входе в простой режим (заказы рекламы в работе, посты со сроком)."""
+    out: List[str] = []
+    try:
+        import time as _t
+
+        from modules import ad_autopost as ap
+        from modules import ad_orders as ad
+        n = len(ap.in_flight_orders())
+        if n:
+            out.append(f"Заказы рекламы в работе ({n}) бот больше не ведёт — переписка по ним придёт вам.")
+        with ad._lock:
+            posts = [e for e in ad._load().values()
+                     if (e.get("post") or {}).get("stage") == ap.PUBLISHED and not e["post"].get("deleted")
+                     and (e["post"].get("delete_at") or 0) > _t.time()]
+        if posts:
+            out.append(f"Посты в канале со сроком ({len(posts)}) бот по сроку не удалит — удалите их сами "
+                       "или выйдите из простого режима до срока.")
+    except Exception as e:
+        logger.debug(f"simple_warnings: {e}")
+    return out
 
 
 def _hold_refunds() -> int:

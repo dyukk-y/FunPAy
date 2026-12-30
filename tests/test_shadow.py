@@ -207,15 +207,15 @@ def test_manual_hand_over_after_instant_switch(auto, monkeypatch):  # noqa: F811
     assert env.bot.channel_posts() == []
 
 
-def test_mode_screen_lists_three_modes_and_shadow_line():
+def test_mode_screen_lists_modes_and_shadow_line():
     from bot.handlers import work_mode as h
     from core import shadow
     shadow.ensure_started()
     text = h.screen_text()
-    for name in ("🚀 Автономный", "🤖 Автоматический", "✋ Ручной"):
+    for name in ("🚀 Автономный", "🤖 Автоматический", "✋ Ручной", "🟢 Простой"):
         assert name in text
     assert "Теневой режим: день 1" in text
-    assert _cbs(h.screen_kb()) == ["wm:set:autonomy", "wm:set:auto", "wm:set:manual", "menu:main"]
+    assert _cbs(h.screen_kb()) == ["wm:set:autonomy", "wm:set:auto", "wm:set:manual", "wm:set:simple", "menu:main"]
 
 
 def test_autonomy_before_shadow_end_asks_once(owner):  # noqa: F811

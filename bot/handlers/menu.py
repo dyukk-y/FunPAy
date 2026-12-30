@@ -74,12 +74,35 @@ async def edit_cancel(c: types.CallbackQuery, state: FSMContext) -> None:
     await c.message.answer("❌ Редактирование отменено.", reply_markup=kb)
     await c.answer()
 
+def _simple_main_text(bot_name: str, st) -> str:
+    """Главный экран простого режима: только то, что работает."""
+    from utils import rich
+    try:
+        clients = accounts_manager.connected_clients()
+        names = ", ".join(html.escape(str(getattr(c.account, "username", "") or c.alias)) for c in clients)
+    except Exception:
+        clients, names = [], ""
+    fp = (f"🟢 FunPay: <b>{names}</b> — " + ("онлайн 24/7" if st.online_keeper.enabled else "онлайн выключен")
+          if clients else "🔴 FunPay не подключён — нажмите «🔑 golden_key»")
+    return rich.join(
+        f"🤖 <b>{bot_name}</b>",
+        "Режим: <b>🟢 Простой</b> — онлайн, поднятие лотов и ответы покупателям через бота",
+        rich.tree([fp,
+                   f"📈 Автоподнятие лотов: {'вкл' if st.auto_lift.enabled else 'выкл'}",
+                   "💬 Сообщения покупателей приходят сюда — отвечайте кнопкой «📨 Ответить»"]),
+        rich.i("Автоответы, реклама, автовыдача, возвраты, ИИ и системные сообщения выключены. "
+               "Вернуть всё: /mode → «Выйти из простого»."))
+
+
 def main_text() -> str:
     """Главный экран: всё важное одним взглядом."""
     from utils.branding import BOT_NAME
     st = s()
     from modules import work_mode
-    lines = [f"🤖 <b>{BOT_NAME}</b>", f"Режим: <b>{work_mode.label()}</b> (/autonomy · /auto · /manual)"]
+    from core import simple
+    if simple.on():
+        return _simple_main_text(BOT_NAME, st)
+    lines = [f"🤖 <b>{BOT_NAME}</b>", f"Режим: <b>{work_mode.label()}</b> (/autonomy · /auto · /manual · /simple)"]
     try:
         from core import shadow
         sl = shadow.status_line()

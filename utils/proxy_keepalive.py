@@ -85,7 +85,7 @@ class ProxyKeepAlive:
                             f"Нужен новый ключ — нажмите кнопку и пришлите его.",
                             _kb(("🔑 Обновить golden_key", "gk:ask")),
                         )
-                    else:
+                    elif not _simple_on():          # простой режим: о связи не пишем, бот переподключится сам
                         await _send_to_all(
                             f"⚠️ <b>Долгая потеря связи с FunPay</b>\n\n"
                             f"Связь не восстанавливается уже <b>{int(outage // 60)} мин</b>.\n"
@@ -115,3 +115,11 @@ class ProxyKeepAlive:
 
 
 proxy_keepalive = ProxyKeepAlive()
+
+
+def _simple_on() -> bool:
+    try:
+        from core import simple
+        return simple.on()
+    except Exception:
+        return False

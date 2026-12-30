@@ -26,6 +26,19 @@ def kb_main_menu() -> InlineKeyboardMarkup:
     except Exception:
         mode_label = "Режим"
     b.button(text=f"{mode_label} режим — сменить", callback_data="wm:menu")
+    try:
+        from core import simple
+        simple_on = simple.on()
+    except Exception:
+        simple_on = False
+    if simple_on:
+        # 🟢 Простой режим: только то, что работает — поднятие лотов, golden_key, настройки уведомлений
+        b.button(text="📈 Поднятие лотов", callback_data="auto:lift")
+        b.button(text="🔔 Уведомления", callback_data="sys:notifs")
+        b.button(text="🔑 golden_key", callback_data="gk:ask")
+        b.button(text="⚙️ Все настройки", callback_data="menu:more")
+        b.adjust(1, 2, 2)
+        return b.as_markup()
     b.button(text="📢 Реклама", callback_data="ad:menu")
     b.button(text="🧠 Автоответы", callback_data="sb:main")
     b.button(text="📝 Тексты и цены", callback_data="lt:main")

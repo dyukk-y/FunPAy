@@ -488,6 +488,13 @@ class AutonomySettings(BaseModel):
     shadow_started: str = ""              # когда начался теневой режим (ISO-дата)
 
 
+class SimpleModeSettings(BaseModel):
+    """🟢 Простой режим (core/simple.py): только онлайн, поднятие лотов и ответы покупателям через бота.
+    Остальные функции и системные сообщения выключены; настройки модулей при этом не меняются."""
+    enabled: bool = False
+    previous: str = ""                    # режим до простого — в него вернётся выход
+
+
 class Settings(BaseModel):
     """Корневая модель всех настроек бота."""
     version: str = "1.2.1"
@@ -537,6 +544,7 @@ class Settings(BaseModel):
     ad_flow: AdFlowSettings = Field(default_factory=AdFlowSettings)
     ad_post: AdPostSettings = Field(default_factory=AdPostSettings)
     autonomy: AutonomySettings = Field(default_factory=AutonomySettings)
+    simple_mode: SimpleModeSettings = Field(default_factory=SimpleModeSettings)
     env_applied: Dict[str, str] = Field(default_factory=dict)  # отпечатки применённых ENV (см. utils/env_config.py)
 
 
