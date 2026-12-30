@@ -96,11 +96,17 @@ async def report_error(
     except Exception:
         pass
 
-    # 3) В TG — только важные
+    # 3) В TG — только важные (и не в простом режиме: там служебных сообщений нет совсем)
     if important is None:
         important = _is_important(error)
     if not important:
         return
+    try:
+        from core import simple
+        if simple.on():
+            return
+    except Exception:
+        pass
 
     # 4) Rate limit — одинаковые ошибки не чаще раза в 5 минут
     key = f"{context}|{summary}"

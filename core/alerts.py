@@ -83,9 +83,20 @@ def strip_html(text: str) -> str:
 def quiet() -> bool:
     """Автономия включена и владелец не просил присылать всё подряд → только шесть случаев и сводка."""
     try:
+        from core import simple
+        if simple.on():
+            return False            # простой режим: сообщения покупателей и продажи — сразу вам
         from config.settings import config_manager
         au = config_manager.settings.autonomy
         return bool(au.enabled and au.quiet_owner)
+    except Exception:
+        return False
+
+
+def _simple_silent() -> bool:
+    try:
+        from core import simple
+        return simple.on()
     except Exception:
         return False
 
@@ -98,6 +109,9 @@ def note(kind: str, text: str, order_id: Optional[str] = None) -> None:
 async def inform(text: str, markup=None, *, kind: str = "info", order_id: Optional[str] = None,
                  force: bool = False) -> bool:
     """Обычное сообщение владельцу: в тихом режиме — только в сводку. → отправлено ли сейчас."""
+    if _simple_silent():
+        logger.info(f"🟢 простой режим — служебное сообщение не отправляю ({kind}): {strip_html(text)[:120]}")
+        return False
     if quiet() and not force:
         note(kind, text, order_id)
         return False
@@ -140,6 +154,10 @@ async def call_owner(case: str, text: str, markup=None, *, key: str = "", order_
     """Позвать владельца. Тот же случай с тем же key — не чаще раза в 6 часов. → отправлено ли."""
     if case not in CASES:
         raise ValueError(f"неизвестный случай вызова: {case}")
+    if case != GOLDEN_KEY and _simple_silent():
+        # Простой режим: из вызовов остаётся только golden_key — без него не работают онлайн и пересылка
+        logger.info(f"🟢 простой режим — вызов «{CASES[case]}» не отправляю: {strip_html(text)[:120]}")
+        return False
     k = f"{case}:{key}"
     now = time.time()
     last = float(_kv_get(f"alert_last:{k}", 0) or 0)

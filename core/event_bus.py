@@ -58,6 +58,13 @@ class EventBus:
     async def emit(self, event_name: str, *args: Any, **kwargs: Any) -> None:
         """Запускает всех подписчиков события параллельно. Падения логируются, не ломают шину."""
         handlers = list(self._handlers.get(event_name, []))
+        if handlers:
+            try:
+                from core import simple
+                if simple.on():       # 🟢 простой режим: только пересылка чатов/продаж/отзывов и пассивный учёт
+                    handlers = [h for h in handlers if simple.allowed(event_name, h)]
+            except Exception as e:
+                logger.debug(f"event_bus: проверка простого режима: {e}")
         if not handlers:
             return
 

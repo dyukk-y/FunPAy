@@ -130,7 +130,8 @@ def kb_message_actions(chat_id: Any, chat_name: str, acc_index: int = 0, purchas
             InlineKeyboardButton(text=f"💬 FunPay: {safe_name} ↗", url=chat_link),
         ],
     ]
-    if purchase:
+    from core import simple
+    if purchase and not simple.on():             # в простом режиме бот не отвечает никому — кнопка ни к чему
         rows.append([InlineKeyboardButton(text="💰 Нет, это мой покупатель — пусть бот отвечает",
                                           callback_data=f"qr:side:{tok}:s")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -432,6 +433,12 @@ def _quiet() -> bool:
     return alerts.quiet()
 
 
+def _ad_cards_on() -> bool:
+    """О рекламном заказе пишет карточка ad_orders. В простом режиме её нет — обычная карточка продажи."""
+    from core import simple
+    return config_manager.settings.ad_flow.enabled and not simple.on()
+
+
 @event_bus.on(Event.NEW_MESSAGE)
 async def notify_message(message) -> None:
     """Отправляет уведомление о новом сообщении в чате FunPay в Telegram админам."""
@@ -483,7 +490,8 @@ async def notify_message(message) -> None:
         # Заказ рекламы ведёт бот: его переписку с покупателем не пересылаем (всё видно в карточке),
         # вопросы покупателя — с пометкой
         ad_label = None
-        if not is_own and not by_bot and author_id != 0:
+        from core import simple
+        if not is_own and not by_bot and author_id != 0 and not simple.on():   # в простом режиме бот заказ не ведёт
             try:
                 from modules.ad_autopost import notification_policy
                 forward, ad_label = notification_policy(message)
@@ -555,7 +563,7 @@ async def notify_message(message) -> None:
                         for uid in recipients:
                             await _send_with_photo(uid, text, None, markup)
                         return
-                if paid and config_manager.settings.ad_flow.enabled and is_ad_lot(paid[0]):
+                if paid and _ad_cards_on() and is_ad_lot(paid[0]):
                     # Вместо «Куплено: лот» приходит карточка заказа рекламы (modules/ad_orders.py)
                     logger.info(f"📨 оплата {paid[1]}: уведомление — карточкой заказа рекламы")
                     return
@@ -705,7 +713,7 @@ async def _notify_sale(order) -> None:
 async def notify_new_order(order) -> None:
     if not config_manager.settings.notifications.new_orders or _quiet():
         return
-    if config_manager.settings.ad_flow.enabled and _is_ad_order(order):
+    if _ad_cards_on() and _is_ad_order(order):
         return  # всё о заказе — в одной карточке «📢 Куплена реклама» (modules/ad_orders.py)
     await _notify_sale(order)
 
@@ -714,7 +722,7 @@ async def notify_new_order(order) -> None:
 async def notify_order_paid(order) -> None:
     if not config_manager.settings.notifications.order_paid or _quiet():
         return
-    if config_manager.settings.ad_flow.enabled and _is_ad_order(order):
+    if _ad_cards_on() and _is_ad_order(order):
         return  # всё о заказе — в одной карточке «📢 Куплена реклама» (modules/ad_orders.py)
     await _notify_sale(order)
 

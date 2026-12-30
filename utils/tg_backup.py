@@ -647,7 +647,10 @@ async def start() -> None:
             parts.append(f"заказы рекламы ({res['orders']}) — очередь, сбор постов и удаление по сроку продолжаются")
         if res.get("files"):
             parts.append(f"файлы автовыдачи ({res['files']})")
-        if parts:
+        from core import simple
+        if parts and simple.on():
+            logger.info("♻️ Восстановлено из резервной копии: " + "; ".join(parts))   # простой режим — без сообщения
+        elif parts:
             from modules.notifications import _send_to_all
             await _send_to_all("♻️ Хостинг очистил данные при перезапуске — восстановил из резервной копии: "
                                + "; ".join(parts) + ".")

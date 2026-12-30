@@ -23,6 +23,7 @@ def bot_commands():
         BotCommand(command="manual", description="✋ ручной режим (мгновенно, автономия выкл.)"),
         BotCommand(command="auto", description="🤖 автоматический режим"),
         BotCommand(command="autonomy", description="🚀 автономный режим"),
+        BotCommand(command="simple", description="🟢 простой режим: онлайн, лоты, ответы"),
         BotCommand(command="shadow", description="🕶 отчёт теневого режима"),
         BotCommand(command="ads", description="реклама: заказы и канал"),
         BotCommand(command="digest", description="📰 сводка за сутки"),
@@ -63,6 +64,14 @@ async def start_background_modules() -> None:
     from modules.online_keeper import online_keeper
 
     import_event_modules()
+
+    from core import simple
+    if simple.on():
+        # 🟢 Простой режим: только онлайн и поднятие лотов. Остальное не запускаем вовсе (core/simple.py)
+        await online_keeper.start()
+        await auto_lift.start()
+        logger.info("🟢 Простой режим: онлайн, автоподнятие лотов и пересылка чатов. Остальные функции выключены.")
+        return
 
     from modules.lot_texts import lot_texts_scheduler
     await lot_texts_scheduler.start()
@@ -132,8 +141,11 @@ async def after_funpay_connected() -> None:
         logger.debug(f"alerts: {e}")
 
     # Дозаполняем названия лотов для сопоставления автовыдачи
-    # (старые конфиги без match_text). В фоне, чтобы не тормозить старт.
+    # (старые конфиги без match_text). В фоне, чтобы не тормозить старт. В простом режиме автовыдачи нет.
     try:
+        from core import simple
+        if simple.on():
+            raise RuntimeError("простой режим")
         from modules.auto_delivery import backfill_match_texts
         asyncio.create_task(loop.run_in_executor(None, backfill_match_texts))
     except Exception as e:
@@ -280,6 +292,18 @@ async def start_after_telegram(bot) -> None:
         await asyncio.get_running_loop().run_in_executor(None, scrub_audit_once)
     except Exception as e:
         logger.warning(f"audit: очистка: {e}")
+    from core import simple
+    if simple.on():
+        # 🟢 Простой режим: тихая резервная копия (переживает очистку data/ при пересборке — вместе с самим
+        # простым режимом) и очередь отправки. Без канала, обновлений, сводки, самопроверки и теневого режима.
+        try:
+            from core import actions
+            from utils import branding, tg_backup
+            app_tasks.extend([asyncio.create_task(branding.apply(bot)), asyncio.create_task(tg_backup.start())])
+            actions.start()
+        except Exception as e:
+            logger.debug(f"simple start: {e}")
+        return
     try:
         from core import actions
         from modules import ad_autopost
@@ -313,6 +337,10 @@ async def report_last_crash() -> None:
     from utils import health
     try:
         report = health.pop_crash_report()
+        from core import simple
+        if report and simple.on():
+            logger.warning("🟢 простой режим — отчёт о сбое только в лог: " + report.replace("<b>", "").replace("</b>", ""))
+            return
         if not report and health.last_host_restart:
             logger.info("Бота остановили снаружи (пересборка или перезапуск контейнера хостингом) — это не сбой")
         if report:
@@ -358,8 +386,10 @@ async def run() -> None:
     except Exception as e:
         logger.warning(f"set_my_commands: {e}")
 
-    from plugins.manager import plugin_manager
-    plugin_manager.reload_all()
+    from core import simple
+    if not simple.on():               # 🟢 простой режим: плагины не загружаем
+        from plugins.manager import plugin_manager
+        plugin_manager.reload_all()
 
     # Сторож зависаний + отчёты о сбоях (utils/health.py)
     from utils import health
@@ -412,7 +442,7 @@ SELFTEST_MODULES = (
     "modules.ad_parse", "modules.ad_channel", "modules.ad_publish", "modules.ad_scheduler",
     "modules.work_mode", "modules.lot_texts", "modules.ai_assistant", "modules.auto_lift",
     "modules.online_keeper", "modules.auto_deactivation", "modules.auto_withdraw", "modules.anti_dumping",
-    "core.conflict", "core.deal_side", "utils.rich", "utils.keyed_locks", "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
+    "core.conflict", "core.deal_side", "core.simple", "utils.rich", "utils.keyed_locks", "utils.updater", "utils.update_guard", "utils.tg_backup", "utils.health", "utils.shutdown",
     "core.alerts", "core.breaker", "core.digest", "core.selfcheck", "bot.handlers.alerts",
     "core.shadow", "bot.handlers.shadow",
     "plugins.manager",
