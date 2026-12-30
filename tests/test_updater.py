@@ -444,7 +444,7 @@ def test_supervisor_handles_update_exit_code():
     src = (REPO / "main.py").read_text(encoding="utf-8")
     assert "update_guard.recover_on_start()" in src and "update_guard.on_child_exit(code)" in src
     assert "update_guard.install_staged(sys.executable)" in src
-    assert src.index("update_guard.on_child_exit(code)") < src.index("record_child_exit(code)")
+    assert src.index("update_guard.on_child_exit(code)") < src.index("record_child_exit(code")
 
 
 def test_supervisor_import_is_stdlib_only():
