@@ -220,7 +220,10 @@ def system_state() -> List[str]:
     try:
         st = _db().kv_get("selfcheck_last") or {}
         if st:
-            lines.append("Самопроверка FunPay: " + ("всё читается" if st.get("ok") else f"⚠️ {st.get('problem', '')}"))
+            from core import selfcheck
+            broken = selfcheck.layout_state()       # ⚠️ — только подтверждённая поломка (час подряд), не разовый сбой
+            lines.append("Самопроверка FunPay: " + (f"⚠️ не читается: {', '.join(broken.get('areas', []))}"
+                                                     if broken else "всё читается"))
     except Exception:
         pass
     return lines

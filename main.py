@@ -210,6 +210,11 @@ def _supervise() -> None:
     delay = 5
     while True:
         started = time.time()
+        try:
+            from utils.health import oom_kills
+            oom_at_start = oom_kills()      # вырастет к падению → убила нехватка памяти, иначе — не она
+        except Exception:
+            oom_at_start = None
         print(f"[supervisor] Запуск бота ({time.strftime('%Y-%m-%d %H:%M:%S')})", flush=True)
         try:
             child["p"] = subprocess.Popen(args, env=env, cwd=str(Path(__file__).resolve().parent))
@@ -247,9 +252,10 @@ def _supervise() -> None:
         if time.time() - started > 300:
             delay = 5
         try:
-            from utils.health import describe_exit, record_child_exit
-            record_child_exit(code)
-            why = describe_exit(code)
+            from utils.health import describe_exit, oom_kills, record_child_exit
+            record_child_exit(code, oom_at_start)
+            now_oom = oom_kills()
+            why = describe_exit(code, None if oom_at_start is None or now_oom is None else now_oom > oom_at_start)
         except Exception:
             why = f"код {code}"
         print(f"[supervisor] ⚠️ Бот упал: {why}. Перезапуск через {delay} с...", flush=True)

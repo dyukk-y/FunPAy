@@ -410,20 +410,97 @@ def test_low_disk_calls_owner_after_two_checks(owner, monkeypatch):
 def test_repeated_crashes_call_owner(owner, monkeypatch):
     from core import app
     from utils import health
-    monkeypatch.setattr(health, "pop_crash_report", lambda: "⚠️ <b>Бот был остановлен аварийно</b>")
+    monkeypatch.setattr(health, "pop_crash_report", lambda: "⚠️ <b>Бот перезапустился после сбоя</b>")
     autonomy(True)
     asyncio.run(app.report_last_crash())
     asyncio.run(app.report_last_crash())
     assert owner.sent == []                                        # в сводку
     asyncio.run(app.report_last_crash())
     assert len(owner.sent) == 1 and "аварийных" in owner.sent[0][0]
+    assert "памят" not in owner.sent[0][0]                         # причину не выдумываем
 
 
-def test_memory_problem_detected(monkeypatch):
+def test_memory_problem_only_against_real_container_limit(monkeypatch):
+    """Сколько занимает сам бот — не тревога (на тарифе 1 ГБ и 300 МБ — норма). Только контейнер у своего лимита."""
     from core import selfcheck
     from utils import health
-    monkeypatch.setattr(health, "rss_mb", lambda: 178.0)
-    assert "178 МБ" in selfcheck.resources_problem()
-    monkeypatch.setattr(health, "rss_mb", lambda: 120.0)
-    monkeypatch.setattr(health, "container_memory", lambda: (500.0, 512.0))
-    assert "500 из 512" in selfcheck.resources_problem()
+    monkeypatch.setattr(health, "rss_mb", lambda: 300.0)
+    monkeypatch.setattr(health, "container_memory", lambda: (320.0, 1024.0))
+    assert selfcheck.resources_problem() is None
+    monkeypatch.setattr(health, "container_memory", lambda: (320.0, None))     # лимит не известен — молчим
+    assert selfcheck.resources_problem() is None
+    monkeypatch.setattr(health, "container_memory", lambda: (990.0, 1024.0))
+    assert "990 из 1024" in selfcheck.resources_problem()
+
+
+def test_memory_alert_only_after_two_hours_in_a_row(owner, monkeypatch):
+    from core import alerts, selfcheck
+    from utils import health
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(selfcheck.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(health, "container_memory", lambda: (1000.0, 1024.0))
+    for _ in range(2):                                             # 0 и 1 ч — наблюдаем молча
+        ok, text = asyncio.run(selfcheck.check_resources())
+        assert not ok and "наблюдением" in text
+        clock["t"] += 3600
+    assert owner.sent == []
+    monkeypatch.setattr(health, "container_memory", lambda: (400.0, 1024.0))   # просело — отсчёт заново
+    assert asyncio.run(selfcheck.check_resources())[0]
+    monkeypatch.setattr(health, "container_memory", lambda: (1000.0, 1024.0))
+    for _ in range(2):
+        asyncio.run(selfcheck.check_resources())
+        clock["t"] += 3600
+    assert owner.sent == []
+    asyncio.run(selfcheck.check_resources())                       # третья подряд — 2 часа выше 92 %
+    assert len(owner.sent) == 1 and "1000 из 1024" in owner.sent[0][0]
+    monkeypatch.setattr(health, "container_memory", lambda: (300.0, 1024.0))
+    assert asyncio.run(selfcheck.check_resources())[0] and not alerts.is_active(alerts.RESOURCES, "memory")
+
+
+def _cgroup(tmp_path, current, limit, inactive, oom=0):
+    (tmp_path / "memory.current").write_text(str(current))
+    (tmp_path / "memory.max").write_text(str(limit))
+    (tmp_path / "memory.stat").write_text(f"anon 1000\nfile 5000\ninactive_file {inactive}\nactive_file 10\n")
+    (tmp_path / "memory.events").write_text(f"low 0\nhigh 0\nmax 3\noom 0\noom_kill {oom}\n")
+
+
+def test_container_memory_without_file_cache(tmp_path, monkeypatch):
+    """«Занято» — как у docker stats, без кэша файлов: иначе на любом тарифе со временем «почти всё занято»."""
+    from utils import health
+    mb = 1024 * 1024
+    monkeypatch.setattr(health, "CGROUP", tmp_path)
+    _cgroup(tmp_path, 1000 * mb, 1024 * mb, 700 * mb)
+    used, limit = health.container_memory()
+    assert round(used) == 300 and round(limit) == 1024
+    (tmp_path / "memory.max").write_text("max")                    # без лимита
+    assert health.container_memory()[1] is None
+    monkeypatch.setenv("MEMORY_LIMIT_MB", "1024")                  # лимит тарифа задан вручную
+    assert health.container_memory()[1] == 1024
+    assert health.oom_kills() == 0
+
+
+def test_host_restart_is_not_reported_as_crash(tmp_path, monkeypatch):
+    """Пересборка / перезапуск контейнера BotHost: процесс убит без записи — это не сбой и не «нехватка памяти»."""
+    import json
+    from utils import health
+    monkeypatch.setattr(health, "CGROUP", tmp_path)
+    monkeypatch.setattr(health, "CRASH_PATH", tmp_path / "last_crash.json")
+    monkeypatch.setattr(health, "HEARTBEAT_PATH", tmp_path / "heartbeat.json")
+    mb = 1024 * 1024
+    _cgroup(tmp_path, 400 * mb, 1024 * mb, 100 * mb)
+    health._atomic_write(health.HEARTBEAT_PATH, {"ts": time.time(), "clean": False, **health.memory_snapshot()})
+    assert health.pop_crash_report() is None and health.last_host_restart
+    # а вот если ядро убивало процессы за память (счётчик oom_kill вырос) — честно говорим
+    health._atomic_write(health.HEARTBEAT_PATH, {"ts": time.time(), "clean": False, **health.memory_snapshot()})
+    _cgroup(tmp_path, 400 * mb, 1024 * mb, 100 * mb, oom=1)
+    report = health.pop_crash_report()
+    assert report and "нехватка памяти" in report
+    assert json.loads(health.HEARTBEAT_PATH.read_text())["oom"] == 0
+
+
+def test_kill_without_evidence_does_not_blame_memory():
+    from utils import health
+    assert "памят" not in health.describe_exit(-9)
+    assert "памят" not in health.describe_exit(137, False) or "не из-за памяти" in health.describe_exit(137, False)
+    assert "нехватки памяти" in health.describe_exit(-9, True)
+    assert "памят" not in health.describe_exit(1)

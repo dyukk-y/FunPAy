@@ -44,10 +44,16 @@ def test_crash_report_texts(tmp_path, monkeypatch):
     monkeypatch.setattr(h, "HEARTBEAT_PATH", tmp_path / "hb.json")
     monkeypatch.setattr(h, "DATA", tmp_path)
 
+    monkeypatch.setattr(h, "CGROUP", tmp_path / "cg")       # без cgroup: лимит и OOM не узнать
     assert h.pop_crash_report() is None                      # первый запуск — тишина
     h.record_child_exit(-9)
     rep = h.pop_crash_report()
-    assert "нехватки памяти" in rep and not (tmp_path / "c.json").exists()
+    assert "SIGKILL" in rep and "памят" not in rep and not (tmp_path / "c.json").exists()   # без доказательства
+    (tmp_path / "cg").mkdir()
+    (tmp_path / "cg" / "memory.events").write_text("oom 1\noom_kill 1\n")
+    h.record_child_exit(-9, oom_before=0)                    # ядро убивало процессы за память — тогда говорим
+    rep = h.pop_crash_report()
+    assert "нехватки памяти" in rep
 
     h.record_crash("бот завис", "where <x>")
     h.record_child_exit(3)                                   # сторож дополняет запись бота
@@ -55,7 +61,10 @@ def test_crash_report_texts(tmp_path, monkeypatch):
     assert "бот завис" in rep and "сторожем зависаний" in rep and "&lt;x&gt;" in rep
 
     (tmp_path / "hb.json").write_text(json.dumps({"ts": time.time(), "clean": False, "memory": "бот 200 МБ"}))
-    assert "аварийно" in h.pop_crash_report()
+    assert h.pop_crash_report() is None                      # остановили снаружи (пересборка) — не сбой
+    (tmp_path / "hb.json").write_text(json.dumps({"ts": time.time(), "clean": False, "memory": "контейнер 1000 "
+                                                  "из 1024 МБ", "used": 1000, "limit": 1024}))
+    assert "нехватка памяти" in h.pop_crash_report()          # а у самого лимита — честно говорим
     h.mark_clean_shutdown()
     assert h.pop_crash_report() is None                      # штатная остановка — без тревоги
 

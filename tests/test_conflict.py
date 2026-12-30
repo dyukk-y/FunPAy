@@ -73,7 +73,11 @@ def test_short_conflict_is_ignored(watch):
 def test_persistent_conflict_calls_owner_once_then_resolves(watch):
     import core.alerts as alerts
     conflict, clock, state, poll, calls, resolved, _ = watch
-    for _ in range(60):                                  # 5 минут конфликта
+    for _ in range(36):                                  # 3 минуты — старый контейнер после пересборки BotHost
+        poll()
+        clock[0] += 5
+    assert not calls
+    for _ in range(26):                                  # больше 5 минут конфликта — это уже две копии
         poll()
         clock[0] += 5
     assert len(calls) == 1
@@ -89,7 +93,7 @@ def test_persistent_conflict_calls_owner_once_then_resolves(watch):
     assert resolved == [(alerts.RESOURCES, conflict.KEY)]
     assert len(resolved.told) == 1 and "больше не мешает" in resolved.told[0]
     state["conflict"] = True                             # новый эпизод — снова можно позвать
-    for _ in range(15):
+    for _ in range(62):
         poll()
         clock[0] += 5
     assert len(calls) == 2

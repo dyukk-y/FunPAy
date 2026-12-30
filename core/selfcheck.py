@@ -6,8 +6,12 @@
   • чат — история одного известного чата разбирается (запасной путь: страница чата целиком);
   • лоты — профиль с лотами разбирается.
 Ошибка сети / 429 / 5xx — это не «сменилась вёрстка»: идёт в предохранитель FunPay (core/breaker.py).
-Ошибка разбора (нет нужного элемента на странице) — подозрение. Повтор через 10 минут; подтвердилось и
-запасной путь тоже не сработал → «FunPay изменил страницу» (раздел 6, случай 5):
+Ошибка разбора (нет нужного элемента на странице) — подозрение, но сначала бот проверяет, что FunPay вообще
+отдал обычную страницу под вашим аккаунтом: страница защиты, техработы, вход, ответ не-JSON — это не «сменилась
+вёрстка», а временная недоступность (в предохранитель, без сообщений). Подозрение перепроверяется каждые
+10 минут; одна удачная проверка его снимает. Только если страница не читается ЦЕЛЫЙ ЧАС подряд, обычная
+главная FunPay при этом открывается и запасной путь тоже не сработал → «FunPay изменил страницу» (раздел 6,
+случай 5):
   • необратимые действия на паузе — возвраты, новые публикации, автовыдача ключей
     (сообщения покупателям идут, всё ждёт и продолжится само);
   • страница сохраняется в data/layout/ без секретов (для разбора);
@@ -15,6 +19,8 @@
 Как только разбор снова работает — пауза снимается сама.
 
 Ещё раз в час: место на диске и память (случай 6), права в канале (случай 4), недоставленные вызовы.
+Память — только относительно настоящего лимита контейнера (cgroup, на BotHost — лимит тарифа, или
+MEMORY_LIMIT_MB), без кэша файлов, и только если держится 2 часа подряд.
 """
 from __future__ import annotations
 
@@ -29,16 +35,39 @@ from utils.logger import logger
 
 EVERY_SEC = 3600
 CONFIRM_SEC = 600               # подозрение на смену вёрстки — перепроверка через 10 минут
+LAYOUT_CONFIRM_SEC = 3600       # и только если не читается час подряд — «FunPay изменил страницу»
 FIRST_DELAY_SEC = 300
 MIN_FREE_MB = 30                # меньше — «нет места»
-MEM_ALERT_MB = 175              # бот больше — «нет памяти» (лимит тарифа — 180)
-MEM_CONTAINER_SHARE = 0.95
+MEM_CONTAINER_SHARE = 0.92      # контейнер занял больше (без кэша файлов) настоящего лимита тарифа…
+MEM_SUSTAIN_SEC = 2 * 3600      # …и держится так 2 часа — только тогда «не хватает памяти»
 LAYOUT_DIR = Path(__file__).resolve().parent.parent / "data" / "layout"
 KEEP_DUMPS = 6
 
 NETWORK_NAMES = ("ConnectionError", "Timeout", "ReadTimeout", "ConnectTimeout", "ProxyError", "SSLError",
                  "ChunkedEncodingError", "TimeoutError", "ConnectionResetError", "RemoteDisconnected")
 PARSE_ERRORS = (AttributeError, TypeError, KeyError, IndexError, ValueError)
+
+
+APP_DATA_RX = re.compile(r'data-app-data="([^"]*)"')
+
+
+def page_ok(account) -> bool:
+    """FunPay отдаёт обычную страницу под этим аккаунтом? Нет (защита, техработы, вход, не 200, сеть) — значит,
+    ошибка разбора временная и «FunPay изменил страницу» говорить нельзя."""
+    try:
+        r = account.method("get", "https://funpay.com/", {}, {}, raise_not_200=False)
+        if getattr(r, "status_code", 0) != 200:
+            return False
+        m = APP_DATA_RX.search(getattr(r, "text", "") or "")
+        if not m:
+            return False
+        import html as _h
+        import json as _j
+        data = _j.loads(_h.unescape(m.group(1)))
+        uid = getattr(account, "id", None)
+        return bool(uid) and str(data.get("userId")) == str(uid)
+    except Exception:
+        return False
 
 
 def _db():
@@ -53,6 +82,8 @@ def classify(e: BaseException) -> str:
     name = type(e).__name__
     if name in ("UnauthorizedError", "AccountNotInitiatedError"):
         return "auth"
+    if name == "JSONDecodeError":           # вместо данных пришла страница защиты/техработ — FunPay недоступен
+        return "network"
     if name in NETWORK_NAMES or isinstance(e, (ConnectionError, TimeoutError)):
         return "network"
     if name == "RequestFailedError" or hasattr(e, "status_code"):
@@ -69,6 +100,12 @@ ORDER_ID_RX = re.compile(r"^[A-Z0-9]{8}$")
 
 
 # ─── Проверки FunPay (в потоке — FunPayAPI синхронный) ───────────────────────
+
+def _acc_key(client) -> int:
+    """Ключ аккаунта в seen_orders/chat_marks — ID аккаунта FunPay (так пишет core/reconcile), не индекс в списке."""
+    from core.reconcile import acc_key
+    return acc_key(client)
+
 
 def _known_order(acc: int) -> Optional[str]:
     rows = _db().query("SELECT order_id FROM seen_orders WHERE acc=? ORDER BY ts DESC LIMIT 1", (acc,))
@@ -112,6 +149,8 @@ def _fallback_chat(account, acc: int) -> None:
     chat = _known_chat(acc)
     if not chat:
         raise LookupError("нет известного чата")
+    if not str(chat).isdigit():
+        raise LookupError("чат без числового номера — запасной путь не подходит")
     c = account.get_chat(int(chat), with_history=True)
     if getattr(c, "id", None) is None:
         raise ValueError("страница чата не разобрана")
@@ -133,7 +172,7 @@ PAUSE_BETWEEN = 2.0     # бережём FunPay: пауза между запр�
 def _run_checks(client) -> Dict[str, dict]:
     """→ {area: {"ok": bool, "kind": auth/network/layout/other, "error": str, "fallback": bool}}."""
     out: Dict[str, dict] = {}
-    acc = getattr(client, "index", 0)
+    acc = _acc_key(client)
     account = client.account
     for area, _title, check, fallback, _url in CHECKS:
         try:
@@ -147,8 +186,15 @@ def _run_checks(client) -> Dict[str, dict]:
                 try:
                     fallback(account, acc)
                     r.update(ok=True, fallback=True)     # запасной путь сработал — работаем, в сводку
+                except LookupError:
+                    pass                                 # запасного пути нет (нет известного заказа/чата)
                 except Exception as e2:
-                    r["fallback_error"] = f"{type(e2).__name__}: {str(e2)[:150]}"
+                    if classify(e2) == "network":
+                        r["kind"] = "network"            # FunPay просто не ответил — не вёрстка
+                    else:
+                        r["fallback_error"] = f"{type(e2).__name__}: {str(e2)[:150]}"
+            if r["kind"] == "layout" and not r["ok"] and not page_ok(account):
+                r["kind"] = "network"                    # FunPay отдал не обычную страницу — временно недоступен
             out[area] = r
         time.sleep(PAUSE_BETWEEN)
     return out
@@ -215,7 +261,8 @@ _suspect: Dict[str, float] = {}
 
 
 async def check_funpay(force_confirm: bool = False) -> Tuple[bool, str]:
-    """Проверка разбора FunPay. → (всё в порядке, описание)."""
+    """Проверка разбора FunPay. → (всё в порядке, описание). force_confirm — кнопка «Проверить снова»
+    (оставлен для совместимости: тревога и так только после часа подряд)."""
     from core import alerts, breaker
     from core.funpay_client import accounts_manager
     clients = accounts_manager.connected_clients()
@@ -245,10 +292,8 @@ async def check_funpay(force_confirm: bool = False) -> Tuple[bool, str]:
     now = time.time()
     _db().kv_set("selfcheck_last", {"ts": now, "ok": not broken,
                                     "problem": "; ".join(errors)[:300] if broken else ""})
-    if degraded:
-        from core import decisions
-        decisions.log(None, "digest_info", f"FunPay: основной разбор не сработал, помог запасной путь — "
-                                           f"{', '.join(sorted(set(degraded)))}")
+    if degraded:     # работа идёт — только в лог, без сводки и сообщений (разовые сбои FunPay бывают каждый день)
+        logger.info(f"🩺 FunPay: основной разбор не сработал, помог запасной путь — {', '.join(sorted(set(degraded)))}")
     if not broken:
         _suspect.clear()
         if layout_state():
@@ -257,11 +302,13 @@ async def check_funpay(force_confirm: bool = False) -> Tuple[bool, str]:
             logger.info("🩺 FunPay: страницы снова разбираются — необратимые действия разрешены")
         return True, "FunPay: заказы, чат и лоты читаются"
     key = ",".join(sorted(set(broken)))
-    first = _suspect.get(key)
-    if not first and not force_confirm:
-        _suspect[key] = now
-        logger.warning(f"🩺 FunPay: подозрение на смену страницы ({'; '.join(errors)}) — перепроверю через 10 мин")
-        return False, "Похоже, FunPay изменил страницу — перепроверю через 10 минут"
+    first = _suspect.setdefault(key, now)
+    for k in [k for k in _suspect if k != key]:
+        _suspect.pop(k, None)                       # другая область — это уже другой эпизод
+    if now - first < LAYOUT_CONFIRM_SEC and not layout_state():
+        logger.warning(f"🩺 FunPay: страница не разобралась ({'; '.join(errors)}) — перепроверяю каждые 10 мин, "
+                       f"тревога только если так целый час")
+        return False, "Страница FunPay не прочиталась — перепроверю через 10 минут"
     st = layout_state()
     if not st:
         saved = [n for n in (save_page(clients[0], a, urls.get(a)) for a in sorted(set(broken))) if n]
@@ -271,7 +318,8 @@ async def check_funpay(force_confirm: bool = False) -> Tuple[bool, str]:
     import html as _h
     await alerts.call_owner(
         alerts.LAYOUT,
-        f"🧩 <b>FunPay изменил страницу</b> — бот не может прочитать: {_h.escape(', '.join(st['areas']))}.\n"
+        f"🧩 <b>FunPay изменил страницу</b> — бот уже час не может прочитать: {_h.escape(', '.join(st['areas']))}, "
+        "хотя сам FunPay открывается.\n"
         f"<code>{_h.escape('; '.join(st.get('errors', []))[:400])}</code>\n\n"
         "Пока так: возвраты, новые публикации и автовыдачу не делаю (всё ждёт), покупателям отвечаю. "
         "Каждый час проверяю сам и продолжу, как только страница снова читается.\n"
@@ -282,7 +330,7 @@ async def check_funpay(force_confirm: bool = False) -> Tuple[bool, str]:
 
 # ─── Ресурсы ────────────────────────────────────────────────────────────────
 
-def resources_problem() -> Optional[str]:
+def disk_problem() -> Optional[str]:
     from core import state_db
     data_dir = Path(state_db.default_db().path).parent
     try:
@@ -294,11 +342,14 @@ def resources_problem() -> Optional[str]:
         probe.unlink()
     except OSError as e:
         return f"не могу записать в data/ ({type(e).__name__}: {str(e)[:80]})"
+    return None
+
+
+def memory_problem() -> Optional[str]:
+    """Память — только относительно НАСТОЯЩЕГО лимита контейнера (cgroup или MEMORY_LIMIT_MB), без кэша файлов.
+    Сколько занимает сам бот, не тревога: на тарифе 1 ГБ и 300 МБ — норма. Лимит не известен — не тревожим."""
     try:
-        from utils.health import container_memory, rss_mb
-        me = rss_mb()
-        if me is not None and me > MEM_ALERT_MB:
-            return f"бот занимает {me:.0f} МБ памяти (лимит тарифа ~180 МБ)"
+        from utils.health import container_memory
         used, limit = container_memory()
         if used and limit and used / limit > MEM_CONTAINER_SHARE:
             return f"контейнер занял {used:.0f} из {limit:.0f} МБ памяти"
@@ -307,27 +358,49 @@ def resources_problem() -> Optional[str]:
     return None
 
 
+def resources_problem() -> Optional[str]:
+    return disk_problem() or memory_problem()
+
+
 _res_strikes = 0
+_mem_since: Optional[float] = None
 
 
 async def check_resources() -> Tuple[bool, str]:
-    global _res_strikes
+    global _res_strikes, _mem_since
     from core import alerts
-    p = resources_problem()
-    if not p:
+    disk = disk_problem()
+    mem = memory_problem()
+    now = time.time()
+    _mem_since = (_mem_since or now) if mem else None
+    if not disk:
         _res_strikes = 0
+    if not disk and not mem:
         if alerts.is_active(alerts.RESOURCES, "disk"):
-            await alerts.resolve(alerts.RESOURCES, "disk", "место и память в норме")
+            await alerts.resolve(alerts.RESOURCES, "disk", "место в норме")
+        if alerts.is_active(alerts.RESOURCES, "memory"):
+            await alerts.resolve(alerts.RESOURCES, "memory", "память в норме")
         return True, "Место на диске и память в норме"
-    _res_strikes += 1
-    if _res_strikes < 2:                    # один всплеск — не повод тревожить
-        return False, f"Подозрение: {p} — перепроверю"
+    if disk:
+        _res_strikes += 1
+        if _res_strikes < 2:                    # один всплеск — не повод тревожить
+            return False, f"Подозрение: {disk} — перепроверю"
+        await alerts.call_owner(
+            alerts.RESOURCES,
+            f"💾 <b>Кончается место на диске:</b> {disk}.\n\nБот работает, но может не сохранить данные. "
+            "Освободите место в панели хостинга и перезапустите бота.",
+            key="disk")
+        return False, disk
+    # память: держится выше порога 2 часа подряд — тогда это не всплеск
+    if now - _mem_since < MEM_SUSTAIN_SEC:
+        return False, f"Память под наблюдением: {mem}"
     await alerts.call_owner(
         alerts.RESOURCES,
-        f"💾 <b>Не хватает ресурсов:</b> {p}.\n\nБот продолжает работать, но может упасть или не сохранить данные. "
-        "Освободите место / перейдите на тариф с большим объёмом памяти в панели хостинга и перезапустите бота.",
-        key="disk")
-    return False, p
+        f"🧠 <b>Контейнеру не хватает памяти:</b> {mem} — уже больше двух часов.\n\n"
+        "Бот работает, но хостинг может его перезапустить. Перезапустите бота; если повторится — "
+        "напишите, разберёмся, что занимает память.",
+        key="memory")
+    return False, mem
 
 
 # ─── Права в канале ─────────────────────────────────────────────────────────

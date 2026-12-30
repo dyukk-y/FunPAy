@@ -313,6 +313,8 @@ async def report_last_crash() -> None:
     from utils import health
     try:
         report = health.pop_crash_report()
+        if not report and health.last_host_restart:
+            logger.info("Бота остановили снаружи (пересборка или перезапуск контейнера хостингом) — это не сбой")
         if report:
             logger.warning(report.replace("<b>", "").replace("</b>", ""))
             from core import alerts
@@ -322,10 +324,10 @@ async def report_last_crash() -> None:
             crashes = [t for t in (db.kv_get("crash_times") or []) if now - float(t) < 3600] + [now]
             db.kv_set("crash_times", crashes[-10:])
             if len(crashes) >= 3:
-                # Раздел 6, случай 6: падает раз за разом (обычно — не хватает памяти на тарифе)
+                # Раздел 6, случай 6: падает раз за разом. Причину не выдумываем — она в отчёте выше
                 await alerts.call_owner(alerts.RESOURCES, report + f"\n\nЗа последний час — {len(crashes)} аварийных "
-                                        "остановки. Скорее всего, не хватает памяти: перейдите на тариф с большим "
-                                        "объёмом или выключите лишние модули.", key="crash")
+                                        "остановки подряд. Перезапустите бота в панели хостинга; если повторится — "
+                                        "пришлите этот отчёт, по нему видно, где сбой.", key="crash")
             else:
                 await alerts.inform(report, kind="crash")
     except Exception as e:

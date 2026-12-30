@@ -44,6 +44,10 @@ def _isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(breaker, "THRESHOLD", 10 ** 9)
     import modules.notifications as notif
     notif._sale_seen.clear()                     # «карточка продажи уже была» — у каждого теста своя
+    from core import selfcheck
+    selfcheck._res_strikes, selfcheck._mem_since = 0, None
+    selfcheck._suspect.clear()
+    monkeypatch.delenv("MEMORY_LIMIT_MB", raising=False)
     yield
     state_db.close_all()
     # Автомат состояний: ни один сценарий не должен делать запрещённых переходов
